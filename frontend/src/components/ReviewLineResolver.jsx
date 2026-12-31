@@ -1,9 +1,9 @@
-import { useState, useEffect, useRef, memo } from 'react';
+import { useState, useEffect, useId, useRef, memo } from 'react';
 import { Check, Save, Sparkles, AlertTriangle, Ban } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
-import { ConformanceMetric } from './ui';
+import { Button, ConformanceMetric, INPUT, Modal } from './ui';
 
 const ReviewLineResolver = memo(function ReviewLineResolver({
     projectName,
@@ -19,6 +19,9 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
     const [text, setText] = useState(line.translated || '');
     const [localConformance, setLocalConformance] = useState(null);
     const [promoting, setPromoting] = useState(false);
+    const [promoteOpen, setPromoteOpen] = useState(false);
+    const [promoteTerm, setPromoteTerm] = useState('');
+    const [promoteTranslation, setPromoteTranslation] = useState('');
     const [blacklisting, setBlacklisting] = useState(false);
     const requestIdRef = useRef(0);
     const userEditedRef = useRef(false);
@@ -32,7 +35,8 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
         translated: line.translated || '',
     });
     const toast = useToast();
-    const { confirm, prompt } = useDialogs();
+    const { confirm } = useDialogs();
+    const textareaId = useId();
 
     const isFirstResetRef = useRef(true);
     useEffect(() => {
@@ -159,22 +163,27 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
         }
     };
 
-    const handlePromote = async () => {
-        const term = await prompt({
-            title: 'Add to the glossary', label: 'English term or phrase', defaultValue: line.original,
-            message: `It is added with the translation "${text.trim()}". Shorten it to the name or term itself.`,
-            confirmLabel: 'Add term',
-        });
-        if (!term) return;
+    const handlePromote = () => {
+        setPromoteTerm((line.original || '').trim());
+        setPromoteTranslation(text.trim());
+        setPromoteOpen(true);
+    };
+
+    const handlePromoteSubmit = async (e) => {
+        e.preventDefault();
+        const term = promoteTerm.trim();
+        const translation = promoteTranslation.trim();
+        if (!term || !translation) return;
         setPromoting(true);
         try {
             await api.acceptFeedbackSuggestion(projectName, {
-                term: term.trim(),
-                translation: text.trim(),
+                term,
+                translation,
                 type: "other",
                 gender: "n/a"
             });
             toast.success(`Added "${term}" to glossary!`);
+            setPromoteOpen(false);
         } catch (err) {
             console.error(err);
             toast.error("Failed to add to glossary");
@@ -234,8 +243,9 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
 
                     {/* Target Translation */}
                     <div className="bg-indigo-50/20 dark:bg-indigo-950/5 p-4 rounded-xl border border-indigo-100 dark:border-indigo-900/30 flex flex-col gap-2 relative">
-                        <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 uppercase tracking-wider">Target Translation</span>
+                        <label htmlFor={textareaId} className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 uppercase tracking-wider">Target Translation</label>
                         <textarea
+                            id={textareaId}
                             value={text}
                             onChange={(e) => {
                                 const nextText = e.target.value;
@@ -259,13 +269,13 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
                                 }
                             }}
                             onKeyDown={(e) => {
-                                if (e.key === 'Enter' && e.ctrlKey) {
+                                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                                     e.preventDefault();
                                     e.stopPropagation();
                                     handleResolve();
                                 }
                             }}
-                            className="w-full min-h-[70px] bg-white dark:bg-gray-800 p-3 rounded-lg border border-gray-200 dark:border-gray-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-gray-900 dark:text-white text-sm font-medium resize-y"
+                            className="w-full min-h-[70px] bg-white dark:bg-gray-800 p-3 rounded-lg border border-gray-200 dark:border-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 dark:focus-visible:ring-indigo-400 text-gray-900 dark:text-white text-sm font-medium resize-y"
                             placeholder="Type translation here..."
                         />
                     </div>
@@ -362,6 +372,52 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
                     </div>
                 </div>
             </div>
+            {promoteOpen && (
+                <Modal
+                    open
+                    title="Add to the glossary"
+                    onClose={() => { if (!promoting) setPromoteOpen(false); }}
+                    width="md"
+                    footer={(
+                        <>
+                            <Button variant="ghost" onClick={() => setPromoteOpen(false)} disabled={promoting}>
+                                Cancel
+                            </Button>
+                            <Button
+                                variant="primary"
+                                type="submit"
+                                form={`promote-glossary-${line.index}`}
+                                disabled={!promoteTerm.trim() || !promoteTranslation.trim() || promoting}
+                            >
+                                {promoting ? 'Adding...' : 'Add term'}
+                            </Button>
+                        </>
+                    )}
+                >
+                    <form id={`promote-glossary-${line.index}`} onSubmit={handlePromoteSubmit} className="space-y-3">
+                        <p className="text-sm text-gray-600 dark:text-gray-300">
+                            Shorten both fields to the name or phrase you want kept consistent across episodes.
+                        </p>
+                        <label className="block space-y-1.5">
+                            <span className="block text-sm font-medium text-gray-700 dark:text-gray-300">English term or phrase</span>
+                            <input
+                                className={INPUT}
+                                value={promoteTerm}
+                                onChange={(e) => setPromoteTerm(e.target.value)}
+                                data-autofocus=""
+                            />
+                        </label>
+                        <label className="block space-y-1.5">
+                            <span className="block text-sm font-medium text-gray-700 dark:text-gray-300">Target translation</span>
+                            <input
+                                className={INPUT}
+                                value={promoteTranslation}
+                                onChange={(e) => setPromoteTranslation(e.target.value)}
+                            />
+                        </label>
+                    </form>
+                </Modal>
+            )}
         </div>
     );
 });

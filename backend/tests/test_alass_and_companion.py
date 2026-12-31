@@ -173,6 +173,82 @@ def test_ass_rows_to_srt_and_companion_strip_overrides_without_dropping_or_leaki
     assert rows[0]["translated"] == "{\\i1Hello world"
 
 
+def test_ass_rows_to_srt_and_companion_collapse_internal_blank_lines(tmp_path):
+    from utils.srt_parser import parse_srt
+
+    media = tmp_path / "Show - S01E03.mkv"
+    media.write_bytes(b"fake")
+    rows = [
+        {
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "First\nSecond",
+            "translated": "Line 1\n\nLine 2",
+            "translations": {"el": "Line 1\n\nLine 2"},
+        },
+        {
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:04,000 --> 00:00:06,000",
+            "original": "Whitespace blank",
+            "translated": "Alpha\r\n  \t \r\n\r\nBeta",
+            "translations": {"el": "Alpha\r\n  \t \r\n\r\nBeta"},
+        },
+        {
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:07,000 --> 00:00:09,000",
+            "original": "ASS double break",
+            "translated": r"{\i1}Top\N\NBottom{\i0}",
+            "translations": {"el": r"{\i1}Top\N\NBottom{\i0}"},
+        },
+        {
+            # Stacked duplicate that only differs by internal blank line -> deduplicated
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:07,000 --> 00:00:09,000",
+            "original": "ASS single break duplicate",
+            "translated": r"Top\NBottom",
+            "translations": {"el": r"Top\NBottom"},
+        },
+        {
+            # Whitespace/newline-only cue -> skipped
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:10,000 --> 00:00:12,000",
+            "original": "Blank only",
+            "translated": r"\N   \N\h",
+            "translations": {"el": r"\N   \N\h"},
+        },
+    ]
+
+    direct_srt = _ass_rows_to_srt(rows, "el")
+    parsed_direct = parse_srt(direct_srt)
+    assert [c["id"] for c in parsed_direct] == ["1", "2", "3"]
+    assert [c["original"] for c in parsed_direct] == [
+        "Line 1\nLine 2",
+        "Alpha\nBeta",
+        "Top\nBottom",
+    ]
+
+    out_path = _write_plain_srt_companion(
+        rows,
+        media,
+        "el",
+        metadata={},
+        project_name="Show",
+        episode_name="S01E03",
+        protect=False,
+        force=True,
+        global_config={"max_chars_per_line": 42, "max_lines": 2},
+    )
+    assert out_path is not None
+    written = Path(out_path).read_text(encoding="utf-8-sig")
+    parsed_companion = parse_srt(written)
+    assert [c["id"] for c in parsed_companion] == ["1", "2", "3"]
+    assert [c["original"] for c in parsed_companion] == [
+        "Line 1\nLine 2",
+        "Alpha\nBeta",
+        "Top\nBottom",
+    ]
+
+
 def test_resolve_alass_cli_rejects_invalid_paths_and_falls_through(tmp_path, monkeypatch, caplog):
     monkeypatch.delenv("ALASS_PATH", raising=False)
     monkeypatch.delenv("ALASS_CLI", raising=False)

@@ -73,6 +73,43 @@ class TestHttpEtagUtils:
         payload = {"count": 3, "items": []}
         assert conditional_json_response(None, payload) is payload
 
+    def test_etag_from_payload_supports_dotted_exclude_keys_without_mutating(self):
+        a = {
+            "ts": 100.0,
+            "runner": {
+                "status": "running",
+                "pending": 4,
+                "throughput": {"lines_per_min": 42.1, "episodes_per_hour": 6.5, "active_minutes": 1.234},
+                "eta_minutes": 15.2,
+            },
+        }
+        b = {
+            "ts": 200.0,
+            "runner": {
+                "status": "running",
+                "pending": 4,
+                "throughput": {"lines_per_min": 41.8, "episodes_per_hour": 6.42, "active_minutes": 1.312},
+                "eta_minutes": 15.5,
+            },
+        }
+        excludes = ("ts", "runner.throughput", "runner.eta_minutes")
+        tag_a = etag_from_payload(a, exclude_keys=excludes)
+        tag_b = etag_from_payload(b, exclude_keys=excludes)
+        assert tag_a == tag_b
+        # Original nested dicts remain untouched for HTTP 200 responses.
+        assert "ts" in a
+        assert a["runner"]["throughput"]["active_minutes"] == 1.234
+        assert a["runner"]["eta_minutes"] == 15.2
+
+        # Non-excluded nested field changes still change the ETag.
+        c = {**a, "runner": {**a["runner"], "pending": 3}}
+        assert etag_from_payload(c, exclude_keys=excludes) != tag_a
+
+        # Missing, None, or non-dict intermediate values do not raise.
+        assert etag_from_payload({"ts": 1.0, "runner": None}, exclude_keys=excludes).startswith('W/"')
+        assert etag_from_payload({"ts": 1.0}, exclude_keys=excludes).startswith('W/"')
+        assert etag_from_payload({"ts": 1.0, "runner": "idle"}, exclude_keys=excludes).startswith('W/"')
+
 
 # ---------------------------------------------------------------------------
 # GET /api/activity
@@ -116,6 +153,53 @@ class TestActivityEtag:
         assert second.status_code == 200
         assert second.headers["etag"] != etag
         assert len(second.json()["jobs"]) == 1
+
+    def test_busy_runner_throughput_drift_keeps_activity_etag_stable(self, client, monkeypatch):
+        from services import agent_runner
+
+        state = {
+            "status": "running",
+            "running": True,
+            "paused": False,
+            "message": "Working",
+            "lanes": [{"lane": 0, "state": "translating", "progress": 25}],
+            "config": {},
+            "pending": 5,
+            "throughput": {"lines_per_min": 50.0, "episodes_per_hour": 6.0, "active_minutes": 1.001},
+            "eta_minutes": 12.0,
+        }
+
+        class BusyRunner:
+            def info(self, log_since=0, quota=False):
+                return {**state, "throughput": dict(state["throughput"])}
+
+        monkeypatch.setattr(agent_runner, "get_runner", lambda: BusyRunner())
+
+        first = client.get("/api/activity?force=true")
+        assert first.status_code == 200
+        etag = first.headers["etag"]
+        assert first.json()["runner"]["throughput"] == state["throughput"]
+        assert first.json()["runner"]["eta_minutes"] == 12.0
+
+        # Simulate wall-clock active_minutes/rate/ETA drift while busy.
+        state["throughput"] = {"lines_per_min": 49.2, "episodes_per_hour": 5.88, "active_minutes": 1.084}
+        state["eta_minutes"] = 12.4
+        activity._cache.update(at=0.0, body=None)
+
+        second = client.get("/api/activity?force=true", headers={"If-None-Match": etag})
+        assert second.status_code == 304
+        assert not second.content
+
+        # Real lane progress change invalidates the ETag and delivers fresh throughput/ETA.
+        state["lanes"] = [{"lane": 0, "state": "translating", "progress": 50}]
+        activity._cache.update(at=0.0, body=None)
+
+        third = client.get("/api/activity?force=true", headers={"If-None-Match": etag})
+        assert third.status_code == 200
+        assert third.headers["etag"] != etag
+        assert third.json()["runner"]["lanes"][0]["progress"] == 50
+        assert third.json()["runner"]["throughput"]["active_minutes"] == 1.084
+        assert third.json()["runner"]["eta_minutes"] == 12.4
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +323,82 @@ class TestAgentRunnerEtag:
         assert updated.status_code == 200
         assert updated.headers["etag"] != etag
         assert updated.json()["log_seq"] == 2
+
+    def test_busy_runner_throughput_drift_returns_304_until_real_state_changes(self, client, monkeypatch):
+        from services import agent_runner
+
+        state = {
+            "enabled": True,
+            "running": True,
+            "status": "running",
+            "message": "Translating",
+            "paused": False,
+            "config": {},
+            "lanes": [{"lane": 0, "state": "translating", "progress": 10}],
+            "log": [{"seq": 1, "text": "started"}],
+            "log_seq": 1,
+            "quota": None,
+            "pending": 3,
+            "throughput": {"lines_per_min": 40.0, "episodes_per_hour": 4.5, "active_minutes": 0.501},
+            "eta_minutes": 18.0,
+        }
+
+        class BusyRunner:
+            def info(self, log_since=0, quota=False):
+                return {
+                    **state,
+                    "throughput": dict(state["throughput"]),
+                    "log": [e for e in state["log"] if e["seq"] > log_since],
+                }
+
+        monkeypatch.setattr(agent_runner, "get_runner", lambda: BusyRunner())
+
+        first = client.get("/api/agent/runner?since=0&quota=false")
+        assert first.status_code == 200
+        etag = first.headers["etag"]
+        assert first.json()["throughput"] == state["throughput"]
+        assert first.json()["eta_minutes"] == 18.0
+
+        # Throughput and ETA drift on the next poll must still return 304.
+        state["throughput"] = {"lines_per_min": 39.4, "episodes_per_hour": 4.41, "active_minutes": 0.551}
+        state["eta_minutes"] = 18.5
+        second = client.get("/api/agent/runner?since=0&quota=false", headers={"If-None-Match": etag})
+        assert second.status_code == 304
+        assert not second.content
+
+        # Real state change (new log entry) returns 200 with a new ETag and latest throughput/ETA.
+        state["log"].append({"seq": 2, "text": "chunk 1 done"})
+        state["log_seq"] = 2
+        third = client.get("/api/agent/runner?since=0&quota=false", headers={"If-None-Match": etag})
+        assert third.status_code == 200
+        assert third.headers["etag"] != etag
+        assert third.json()["log_seq"] == 2
+        assert third.json()["throughput"]["active_minutes"] == 0.551
+        assert third.json()["eta_minutes"] == 18.5
+
+
+    def test_quiet_poll_after_a_log_burst_returns_304_and_a_new_line_returns_200(self, client, monkeypatch):
+        from services import agent_runner
+
+        lines = [{"seq": 1, "text": "started"}]
+
+        class LoggingRunner:
+            def info(self, log_since=0, quota=False):
+                return {"running": True, "status": "running", "lanes": [], "log_seq": lines[-1]["seq"],
+                        "log": [e for e in lines if e["seq"] > log_since]}
+
+        monkeypatch.setattr(agent_runner, "get_runner", lambda: LoggingRunner())
+        since, etag = 0, None
+        for seq in range(2, 6):
+            lines.append({"seq": seq, "text": f"chunk {seq} done"})
+            burst = client.get(f"/api/agent/runner?since={since}", headers={"If-None-Match": etag} if etag else {})
+            assert burst.status_code == 200
+            assert burst.json()["log"] == [e for e in lines if e["seq"] > since]
+            since, etag = burst.json()["log_seq"], burst.headers["etag"]
+
+            quiet = client.get(f"/api/agent/runner?since={since}", headers={"If-None-Match": etag})
+            assert quiet.status_code == 304
+            assert not quiet.content
 
 
 # ---------------------------------------------------------------------------

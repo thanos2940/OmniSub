@@ -18,7 +18,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -30,6 +30,7 @@ from services.backup_service import (
     import_migration_bundle,
     inspect_migration_bundle,
 )
+from utils.http_etag import conditional_json_response, etag_from_payload
 
 logger = logging.getLogger(__name__)
 
@@ -38,11 +39,68 @@ router = APIRouter(prefix="/api/backup", tags=["backup"])
 DOWNLOAD_LINK_TTL = 600  # seconds a one-time download link stays valid
 _download_links: Dict[str, Tuple[str, float]] = {}  # token -> (mode, expires at)
 
+# Cache the backup estimate briefly so repeated visits to the Backup settings tab
+# do not re-walk projects/ and translation_memory/ on every mount.
+_ESTIMATE_TTL = 30.0
+_estimate_cache: Dict[str, Any] = {"ts": 0.0, "data": None, "etag": None, "data_dir": None}
+_estimate_cache_version: int = 0
+_estimate_lock: Optional[asyncio.Lock] = None
+_estimate_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_estimate_lock() -> asyncio.Lock:
+    global _estimate_lock, _estimate_lock_loop
+    loop = asyncio.get_running_loop()
+    if _estimate_lock is None or _estimate_lock_loop is not loop:
+        _estimate_lock = asyncio.Lock()
+        _estimate_lock_loop = loop
+    return _estimate_lock
+
+
+def invalidate_estimate_cache() -> None:
+    """Clear the cached backup estimate so the next request recomputes from disk."""
+    global _estimate_cache_version
+    _estimate_cache_version += 1
+    _estimate_cache["ts"] = 0.0
+    _estimate_cache["data"] = None
+    _estimate_cache["etag"] = None
+    _estimate_cache["data_dir"] = None
+
 
 @router.get("/estimate")
-async def estimate_backup():
+async def estimate_backup(request: Request = None):
     """Return project/episode counts and estimated backup sizes."""
-    return await asyncio.to_thread(get_backup_estimate)
+    from utils import paths
+
+    current_data_dir = paths.DATA_DIR
+    now = time.time()
+    cached = _estimate_cache["data"]
+    if (
+        cached is not None
+        and _estimate_cache["data_dir"] == current_data_dir
+        and (now - _estimate_cache["ts"]) < _ESTIMATE_TTL
+    ):
+        return conditional_json_response(request, cached, etag=_estimate_cache["etag"])
+
+    async with _get_estimate_lock():
+        now = time.time()
+        cached = _estimate_cache["data"]
+        if (
+            cached is not None
+            and _estimate_cache["data_dir"] == current_data_dir
+            and (now - _estimate_cache["ts"]) < _ESTIMATE_TTL
+        ):
+            return conditional_json_response(request, cached, etag=_estimate_cache["etag"])
+
+        version = _estimate_cache_version
+        result = await asyncio.to_thread(get_backup_estimate)
+        etag = etag_from_payload(result)
+        if _estimate_cache_version == version:
+            _estimate_cache["data"] = result
+            _estimate_cache["etag"] = etag
+            _estimate_cache["ts"] = time.time()
+            _estimate_cache["data_dir"] = current_data_dir
+        return conditional_json_response(request, result, etag=etag)
 
 
 @router.post("/export-link")
@@ -192,6 +250,9 @@ async def import_backup(
                 remap_unc_to_local=do_remap,
                 path_replacements=path_replacements,
             )
+
+            # Invalidate the cached backup estimate immediately after restoring the bundle
+            invalidate_estimate_cache()
 
             # Reload storage configuration and state
             try:

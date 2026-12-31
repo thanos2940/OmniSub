@@ -1,7 +1,7 @@
-import { memo, useCallback, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Save, Sparkles, EyeOff, Globe, RotateCcw, Trash2 } from 'lucide-react';
-import { Button, Notice } from './ui';
+import { Button, Notice, StatusChip } from './ui';
 import { useToast } from '../context/ToastContext';
 import TermHarvestModal from './TermHarvestModal';
 import { useGlossaryState, stripUids, NO_SUPPRESSED_TERMS } from './glossary/useGlossaryState';
@@ -20,6 +20,7 @@ const GlossaryEditor = ({
     parentProject = null,
     suppressedTerms: initialSuppressed = NO_SUPPRESSED_TERMS,
     embedded = false,
+    onDirtyChange,   // told when unsaved edits appear and go, so a dialog around the editor can guard its close
 }) => {
     const toast = useToast();
     const [showSuppressed, setShowSuppressed] = useState(false);
@@ -63,6 +64,7 @@ const GlossaryEditor = ({
         handleBulkDelete,
         handleHarvestedTermsAdded,
         dirtyRef,
+        isDirty,
         serverChanged,
         reloadFromServer,
         markSaved,
@@ -75,6 +77,9 @@ const GlossaryEditor = ({
         parentProject,
         toast,
     });
+
+    useEffect(() => { onDirtyChange?.(isDirty); }, [isDirty, onDirtyChange]);
+    useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
     const handleAddTermAndScroll = useCallback(() => {
         handleAddTerm();
@@ -116,9 +121,12 @@ const GlossaryEditor = ({
                 </div>
 
                 {!hideSaveButton && !readOnly && (
-                    <Button variant="primary" size="sm" icon={Save} onClick={handleSave} loading={isSaving}>
-                        {isSaving ? 'Saving…' : 'Save glossary'}
-                    </Button>
+                    <div className="flex items-center gap-2">
+                        {isDirty && <StatusChip tone="warning">Unsaved changes</StatusChip>}
+                        <Button variant="primary" size="sm" icon={Save} onClick={handleSave} loading={isSaving}>
+                            {isSaving ? 'Saving…' : 'Save glossary'}
+                        </Button>
+                    </div>
                 )}
             </div>
 
@@ -159,10 +167,10 @@ const GlossaryEditor = ({
                         className="bg-amber-50/70 dark:bg-amber-950/20 border-b border-amber-200 dark:border-amber-900/50 p-4"
                     >
                         <div className="flex items-center justify-between mb-2">
-                            <h4 className="text-xs font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                            <h3 className="text-xs font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
                                 <EyeOff className="w-4 h-4 text-amber-600" />
                                 Suppressed Parent Universe Terms for this Project
-                            </h4>
+                            </h3>
                             <span className="text-[11px] text-amber-700 dark:text-amber-400">
                                 Click Restore on any term to inherit it again.
                             </span>

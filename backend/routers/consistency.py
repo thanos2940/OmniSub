@@ -52,7 +52,7 @@ def _get_consistency_cached(
     if_none_match: Optional[str],
 ) -> Tuple[Optional[Dict[str, Any]], str, bool]:
     projects_root = resolved_projects_root()
-    meta = storage.load_project_metadata(project) or {}
+    meta = storage.load_effective_project_metadata(project)
     terms = [
         (
             t["term"],
@@ -124,7 +124,7 @@ async def fix_consistency(project: str, body: ConsistencyFix, background_tasks: 
     The glossary already holds the canonical target, so re-translating the affected
     scenes enforces it.
     """
-    metadata = storage.load_project_metadata(project) or {}
+    metadata = await asyncio.to_thread(storage.load_effective_project_metadata, project)
     model = body.model or resolve_model("translation", metadata)
     job_id = create_job("consistency_fix", project_name=project)
     from services.translation_service import _process_targeted_retranslation

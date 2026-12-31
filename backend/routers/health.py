@@ -10,11 +10,12 @@ import asyncio
 import shutil
 import logging
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional
 
 from fastapi import APIRouter
 
 from utils import storage
+from utils.media_roots import runtime_roots, validate_runtime_path_in_roots
 from routers.settings import get_api_key, has_api_key, verify_gemini_key
 from integrations.sonarr import SonarrConfig, test_connection as sonarr_test
 from integrations.radarr import RadarrConfig, test_connection as radarr_test
@@ -41,12 +42,15 @@ _MAX_MEDIA_EPISODE_READS = 50
 
 
 def _sample_media_dir(
+    allowed_roots: Optional[List[Path]] = None,
     *,
     max_dir_probes: int = _MAX_MEDIA_DIR_PROBES,
     max_episodes_per_project: int = _MAX_MEDIA_EPISODES_PER_PROJECT,
     max_episode_reads: int = _MAX_MEDIA_EPISODE_READS,
 ) -> str:
-    """Find one resolved media directory from synced episodes (for a write test)."""
+    """Find one resolved media directory from synced episodes (for a write test).
+
+    With *allowed_roots* (strict media roots) a folder outside them is skipped, not returned."""
     probed_dirs: set[str] = set()
     total_reads = 0
 
@@ -71,9 +75,38 @@ def _sample_media_dir(
             if parent in probed_dirs:
                 continue
             probed_dirs.add(parent)
-            if Path(parent).exists():
+            ok, _, _ = validate_runtime_path_in_roots(
+                parent, allowed_roots, must_exist=True, expect_dir=True
+            )
+            if ok and Path(parent).exists():
                 return parent
     return ""
+
+
+def _write_test(media_dir: str, allowed_roots: Optional[List[Path]]) -> Dict[str, Any]:
+    """Write and remove a probe file in *media_dir*, unless the folder or the probe path is unsafe."""
+    probe = Path(media_dir) / ".omnisub_write_test"
+    try:
+        ok, _, reason = validate_runtime_path_in_roots(media_dir, allowed_roots, must_exist=True, expect_dir=True)
+        if ok:
+            ok, _, reason = validate_runtime_path_in_roots(probe, allowed_roots, must_exist=False, expect_dir=False)
+        if ok and probe.is_symlink():
+            ok, reason = False, "path is a symlink"
+        if not ok:
+            return _ok(
+                False,
+                f"write test refused: {reason}",
+                "Check the path mappings, and remove a linked .omnisub_write_test from the media folder.",
+            )
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return _ok(True, f"writable: {media_dir}")
+    except Exception as e:
+        return _ok(
+            False,
+            f"cannot write to {media_dir}: {e}",
+            "The worker must write .srt next to media — fix permissions/mount.",
+        )
 
 
 def _check_paths(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -92,19 +125,10 @@ def _check_paths(config: Dict[str, Any]) -> Dict[str, Any]:
         })
     # Write test in a real media directory
     write = {"status": "skip", "detail": "no synced media directory found", "hint": ""}
-    media_dir = _sample_media_dir()
+    allowed_roots = runtime_roots(config)
+    media_dir = _sample_media_dir(allowed_roots)
     if media_dir:
-        probe = Path(media_dir) / ".omnisub_write_test"
-        try:
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-            write = _ok(True, f"writable: {media_dir}")
-        except Exception as e:
-            write = _ok(
-                False,
-                f"cannot write to {media_dir}: {e}",
-                "The worker must write .srt next to media — fix permissions/mount.",
-            )
+        write = _write_test(media_dir, allowed_roots)
     return {"mappings": results, "write_test": write}
 
 

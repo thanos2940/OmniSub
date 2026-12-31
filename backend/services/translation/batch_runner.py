@@ -13,11 +13,13 @@ from utils import storage
 from utils.executors import run_in_export_executor
 from utils.language_codes import to_code
 from utils.work_origin import is_japanese_work
+from utils.translation_rules import resolve_style_preferences
 from utils.translation_lookup import set_entry_translation
 from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint
 from utils.llm_utils import strip_reasoning_blocks
+from utils.cue_breaks import restore_cue_breaks
 from utils.structured_output import parse_structured
-from utils.rate_limiter import translation_rate_limiter, active_model_var
+from utils.rate_limiter import per_model_rate_limiter, active_model_var
 from utils.translation_memory import (
     build_glossary_matcher,
     build_priority_glossary_block,
@@ -35,6 +37,7 @@ from services.prompt_assembler import (
     assemble_episode_request,
     assemble_scene_request,
     compile_bible,
+    speaker_hints_for,
 )
 from services.translation.atomic_runner import _translate_episode_atomic
 from services.translation.cue_dedup import (
@@ -44,6 +47,7 @@ from services.translation.cue_dedup import (
     resolve_translate_lyrics,
 )
 from services.translation.helpers import _pipeline_pause
+from services.unit_finalizer import finalize_units, finalizer_options, flag_cue
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +60,23 @@ def _is_translatable_cue(entry: Dict, translate_lyrics: bool = True) -> bool:
 def _is_job_cancelled(job_id: str) -> bool:
     """Safely check whether the given job has been marked cancelled."""
     return bool(job_id and job_id in jobs and jobs[job_id].cancelled)
+
+
+def _finalize_reply(
+    rows: List[Dict],
+    replies: Dict[int, str],
+    target_code: str,
+    target_lang: str,
+    project_meta: Dict,
+    global_config: Dict,
+    glossary: Optional[Dict],
+    vocab: Any,
+) -> tuple[Dict[int, str], Dict[int, List[str]]]:
+    """``finalize_units`` for retranslated rows (by row number), their speaker breaks put back first."""
+    sources = {i: rows[i].get("original") or "" for i in replies}
+    options = {**finalizer_options(project_meta, global_config, vocab), "glossary": glossary}
+    restored = {i: restore_cue_breaks(text, sources[i]) for i, text in replies.items()}
+    return finalize_units(sources, restored, target_code, target_lang, **options)
 
 
 def _load_project_glossary_vocab(project_name: str, glossary: Optional[Dict]) -> Any:
@@ -335,7 +356,13 @@ async def _process_batch_translation(
     """Process batch translation across multiple episodes with optional auto-pipeline steps."""
     update_job(job_id, status="running", progress=0.0, message="Starting translation...", log="Job started")
     try:
-        metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
+        def _load_resolved_meta() -> Optional[Dict]:
+            return (
+                storage.load_resolved_project_metadata(project_name)
+                or storage.load_project_metadata(project_name)
+            )
+
+        metadata = await asyncio.to_thread(_load_resolved_meta)
         if not metadata:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -364,6 +391,7 @@ async def _process_batch_translation(
             top_k=storage.get_project_setting(metadata, "top_k"),
             top_p=storage.get_project_setting(metadata, "top_p"),
             japanese_work=is_japanese_work(metadata),
+            **resolve_style_preferences(metadata),
         )
 
         episode_names_snapshot = list(episode_names)
@@ -472,7 +500,7 @@ async def _process_batch_translation(
             if new_glossary != glossary or new_guide != context_guide:
                 glossary = new_glossary
                 context_guide = new_guide
-                metadata = await asyncio.to_thread(storage.load_project_metadata, project_name) or metadata
+                metadata = await asyncio.to_thread(_load_resolved_meta) or metadata
                 shared_agent = create_translation_pipeline(
                     project_name=project_name,
                     target_language=target_lang,
@@ -485,6 +513,7 @@ async def _process_batch_translation(
                     top_k=storage.get_project_setting(metadata, "top_k"),
                     top_p=storage.get_project_setting(metadata, "top_p"),
                     japanese_work=is_japanese_work(metadata),
+                    **resolve_style_preferences(metadata),
                 )
 
         if is_simple_pipeline:
@@ -493,7 +522,7 @@ async def _process_batch_translation(
                 update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
 
-            metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
+            metadata = await asyncio.to_thread(_load_resolved_meta) or metadata
             context_guide = metadata.get("context_guide", "")
             glossary = metadata.get("glossary", {"terms": []})
             
@@ -509,6 +538,7 @@ async def _process_batch_translation(
                 top_k=storage.get_project_setting(metadata, "top_k"),
                 top_p=storage.get_project_setting(metadata, "top_p"),
                 japanese_work=is_japanese_work(metadata),
+                **resolve_style_preferences(metadata),
             )
             update_job(job_id, message="Step 2/2: Translating episodes...", progress=10.0)
 
@@ -526,7 +556,7 @@ async def _process_batch_translation(
                 episode_name=ep_name,
                 target_lang=target_lang,
                 shared_agent=shared_agent,
-                rate_limiter=translation_rate_limiter,
+                rate_limiter=per_model_rate_limiter.get_limiter(model),
                 semaphore=semaphore,
                 global_config=global_config,
                 total_episodes=total,
@@ -626,7 +656,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
         model = global_config.get("default_translation_model", "gemini-flash-lite-latest")
     active_model_var.set(model)
     try:
-        metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
+        metadata = await asyncio.to_thread(storage.load_effective_project_metadata, project_name)
         if not metadata:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -712,8 +742,10 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
 
             update_job(job_id, log=f"Episode {ep_name}: Retranslating {len(affected_scenes)} affected scene(s)...")
 
+            replies: Dict[int, str] = {}
+            followers_by_global: Dict[int, List[int]] = {}
+
             async def _retranslate_scene_task(scene: Dict):
-                nonlocal total_lines_updated
                 async with semaphore:
                     if _is_job_cancelled(job_id):
                         return
@@ -726,10 +758,10 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                     source_texts: List[str] = [
                         lines[local_i].get("original", "") for local_i in scene_dedup.representatives
                     ]
-                    scene_followers_by_global: Dict[int, List[int]] = {
+                    followers_by_global.update({
                         scene["start_index"] + rep: [scene["start_index"] + f for f in flist]
                         for rep, flist in scene_dedup.followers_by_rep.items()
-                    }
+                    })
                     if not source_texts:
                         return
 
@@ -756,6 +788,8 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                             translatable_indices,
                             priority_block=priority_block,
                             character_block=character_block,
+                            speaker_hints=speaker_hints_for([parsed_srt[i] for i in translatable_indices]),
+                            keep_speaker_breaks=True,
                         )
 
                     req = _build_scene_req()
@@ -794,17 +828,8 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                             global_idx = req.index_map[llm_idx]
                             if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
                                 parsed_srt[global_idx], translate_lyrics=translate_lyrics
-                            ):
-                                new_text = item["text"]
-                                for target_idx in [global_idx, *scene_followers_by_global.get(global_idx, ())]:
-                                    if 0 <= target_idx < len(parsed_srt) and _is_translatable_cue(
-                                        parsed_srt[target_idx], translate_lyrics=translate_lyrics
-                                    ):
-                                        if parsed_srt[target_idx].get("translated") != new_text:
-                                            parsed_srt[target_idx]["translated"] = new_text
-                                            parsed_srt[target_idx].setdefault("translations", {})[target_lang_code] = new_text
-                                            parsed_srt[target_idx].pop("from_tm", None)
-                                            total_lines_updated += 1
+                            ) and (item.get("text") or "").strip():
+                                replies[global_idx] = item["text"]
 
             tasks = [_retranslate_scene_task(sc) for sc in affected_scenes]
             await asyncio.gather(*tasks)
@@ -812,6 +837,26 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
             if _is_job_cancelled(job_id):
                 update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
+
+            finals, issues = await asyncio.to_thread(
+                _finalize_reply, parsed_srt, replies, target_lang_code, target_lang,
+                metadata, global_config, glossary, glossary_vocab,
+            )
+            for global_idx, new_text in finals.items():
+                if not new_text.strip():
+                    continue   # leaked prompt text: the line keeps what it had
+                # A spoken line's copies are the same event on another ASS layer (plan_episode_cues), never the
+                # same words at another moment. Repeated signs and lyrics were asked for once.
+                for target_idx in [global_idx, *followers_by_global.get(global_idx, ())]:
+                    if 0 <= target_idx < len(parsed_srt) and _is_translatable_cue(
+                        parsed_srt[target_idx], translate_lyrics=translate_lyrics
+                    ):
+                        if parsed_srt[target_idx].get("translated") != new_text:
+                            parsed_srt[target_idx]["translated"] = new_text
+                            parsed_srt[target_idx].setdefault("translations", {})[target_lang_code] = new_text
+                            parsed_srt[target_idx].pop("from_tm", None)
+                            total_lines_updated += 1
+                        flag_cue(parsed_srt[target_idx], issues.get(global_idx))
 
             total_scenes_retranslated += len(affected_scenes)
 
@@ -883,7 +928,7 @@ async def _process_retranslation_for_comparison(
     except Exception:
         pass
     try:
-        project_meta = await asyncio.to_thread(storage.load_project_metadata, project_name)
+        project_meta = await asyncio.to_thread(storage.load_effective_project_metadata, project_name)
         if not project_meta:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -968,6 +1013,7 @@ async def _process_retranslation_for_comparison(
                     character_context=character_block,
                     priority_glossary=priority_block,
                     collect_new_terms=False,
+                    keep_speaker_breaks=True,
                 )
 
             req = _build_episode_req()
@@ -1009,10 +1055,13 @@ async def _process_retranslation_for_comparison(
                 llm_idx = item["index"] - 1
                 if 0 <= llm_idx < len(req.index_map):
                     global_idx = req.index_map[llm_idx]
+                    new_text = item.get("text") or ""
+                    if not new_text.strip():
+                        continue
                     if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
                         parsed_srt[global_idx], translate_lyrics=translate_lyrics
                     ):
-                        translated_map[global_idx] = item["text"]
+                        translated_map[global_idx] = new_text
         else:
             from adk_agents.llm_factory import get_recommended_chunk_size
             configured_max = global_config.get("max_lines_per_scene", 450)
@@ -1081,6 +1130,8 @@ async def _process_retranslation_for_comparison(
                             context_hint=context_hint,
                             priority_block=priority_block,
                             character_block=character_block,
+                            speaker_hints=speaker_hints_for([parsed_srt[i] for i in scene_translatable_indices]),
+                            keep_speaker_breaks=True,
                         )
 
                     req = _build_cmp_scene_req()
@@ -1117,10 +1168,13 @@ async def _process_retranslation_for_comparison(
                         llm_idx = item["index"] - 1
                         if 0 <= llm_idx < len(req.index_map):
                             global_idx = req.index_map[llm_idx]
+                            new_text = item.get("text") or ""
+                            if not new_text.strip():
+                                continue
                             if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
                                 parsed_srt[global_idx], translate_lyrics=translate_lyrics
                             ):
-                                translated_map[global_idx] = item["text"]
+                                translated_map[global_idx] = new_text
 
             tasks = []
             for i, sc in enumerate(scenes):
@@ -1134,7 +1188,14 @@ async def _process_retranslation_for_comparison(
                 update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
 
+        translated_map, line_issues = await asyncio.to_thread(
+            _finalize_reply, parsed_srt, translated_map, target_lang_code, target_lang,
+            project_meta, global_config, glossary, glossary_vocab,
+        )
         fan_out_map(translated_map, dedup_plan.followers_by_rep)
+        for rep, found in list(line_issues.items()):
+            for copy_idx in dedup_plan.followers_by_rep.get(rep, ()):
+                line_issues.setdefault(copy_idx, found)
 
         primary_code = to_code(project_meta.get("target_language") or "Greek")
         if apply_in_place:
@@ -1149,6 +1210,8 @@ async def _process_retranslation_for_comparison(
                         primary_lang_code=primary_code,
                     )
         for idx, new_text in translated_map.items():
+            if not new_text or not new_text.strip():
+                continue
             if 0 <= idx < len(parsed_srt) and _is_translatable_cue(
                 parsed_srt[idx], translate_lyrics=translate_lyrics
             ):
@@ -1173,6 +1236,7 @@ async def _process_retranslation_for_comparison(
                         primary_lang_code=primary_code,
                     )
                     entry["retranslated_text"] = new_text
+                    flag_cue(entry, line_issues.get(idx))
 
         ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or {}
         if apply_in_place:
