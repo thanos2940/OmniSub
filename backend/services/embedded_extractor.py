@@ -7,7 +7,7 @@ and the auto pipeline.
 """
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import functools
 import logging
 import ntpath
@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 
 from utils import storage, media_probe_cache
 from utils.language_codes import to_code
+from utils.media_roots import runtime_roots, validate_runtime_path_in_roots
 from integrations import embedded_subs
 from integrations.media_sync_engine import MediaSyncEngine, prefer_ass_for_project
 from integrations.subtitle_scanner import SubtitleScannerService, ScanResult
@@ -246,19 +247,57 @@ class BatchDirEntryCache:
             return scan_result
 
 
+def _media_path_allowed(path_value: Any, allowed_roots: Optional[List[Path]], label: str) -> bool:
+    """False (with a warning) when strict media roots refuse *path_value*."""
+    ok, _, reason = validate_runtime_path_in_roots(path_value, allowed_roots, must_exist=False, expect_dir=False)
+    if not ok:
+        logger.warning("Blocked unsafe or out-of-root path %r (%s): %s", path_value, label, reason)
+    return ok
+
+
+def _confine_scan(scan: Any, allowed_roots: Optional[List[Path]], label: str) -> Any:
+    """Return *scan* without the subtitle files strict media roots refuse to read.
+
+    The scan itself may be shared by the batch directory cache, so a changed copy is returned.
+    When the primary source is refused, the next allowed source file takes its place.
+    """
+    if allowed_roots is None:
+        return scan
+    source = scan.source_sub_path if scan.has_source_sub else None
+    target = scan.target_sub_path if scan.has_target_sub else None
+    sources = [p for p in scan.source_subs if _media_path_allowed(p, allowed_roots, label)]
+    if source and source not in sources:
+        if source in scan.source_subs or not _media_path_allowed(source, allowed_roots, label):
+            source = sources[0] if sources else None
+    if target and not _media_path_allowed(target, allowed_roots, label):
+        target = None
+    return replace(
+        scan,
+        has_source_sub=bool(source),
+        source_sub_path=source,
+        source_subs=sources,
+        has_target_sub=bool(target),
+        target_sub_path=target,
+    )
+
+
 def _find_local_fallback_media_sync(
     project_name: str,
     episode_name: str,
     ep_meta: Dict[str, Any],
     *,
     search_project_dir: bool = True,
+    allowed_roots: Optional[List[Path]] = None,
 ) -> Optional[str]:
     """Search local episode directory (and optionally project directory) for a video file."""
+    label = f"{project_name}/{episode_name}"
     ep_dir = storage.episode_dir(project_name, episode_name)
     if ep_dir.exists():
         for vf in ep_dir.iterdir():
             if vf.is_file() and vf.suffix.lower() in _VIDEO_FALLBACK_EXTS:
                 found = str(vf)
+                if not _media_path_allowed(found, allowed_roots, label):
+                    continue
                 ep_meta["arr_media_path"] = found
                 storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
                 return found
@@ -269,6 +308,8 @@ def _find_local_fallback_media_sync(
             for vf in proj_dir.iterdir():
                 if vf.is_file() and vf.suffix.lower() in _VIDEO_FALLBACK_EXTS and ep_lower in vf.stem.lower():
                     found = str(vf)
+                    if not _media_path_allowed(found, allowed_roots, label):
+                        continue
                     ep_meta["arr_media_path"] = found
                     storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
                     return found
@@ -297,19 +338,23 @@ def _resolve_missing_media_fallback_sync(
     path_resolver: Any,
     *,
     search_local_dirs: bool = True,
+    allowed_roots: Optional[List[Path]] = None,
 ) -> Optional[str]:
-    """Fallback media discovery when a resolved path misses the scanned directory cache."""
+    """Fallback media discovery when a resolved path misses the scanned directory cache.
+
+    A path outside *allowed_roots* is neither saved nor returned."""
     media_path = None
+    label = f"{project_name}/{episode_name}"
     if raw_media_path:
         found = path_resolver.find_media_file(raw_media_path, episode_name=episode_name)
-        if found:
+        if found and _media_path_allowed(found, allowed_roots, label):
             media_path = found
             if ep_meta.get("arr_media_path") != media_path:
                 ep_meta["arr_media_path"] = media_path
                 storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
             return media_path
         resolved = path_resolver.resolve(raw_media_path) if path_resolver is not None else resolved_media_path
-        if resolved and Path(resolved).exists():
+        if resolved and _media_path_allowed(resolved, allowed_roots, label) and Path(resolved).exists():
             media_path = resolved
             if ep_meta.get("arr_media_path") != media_path:
                 ep_meta["arr_media_path"] = media_path
@@ -322,8 +367,38 @@ def _resolve_missing_media_fallback_sync(
             episode_name,
             ep_meta,
             search_project_dir=True,
+            allowed_roots=allowed_roots,
         )
     return None
+
+
+def _confine_mapped_media_path_sync(
+    project_name: str,
+    episode_name: str,
+    raw_media_path: str,
+    mapped_media_path: str,
+    ep_meta: Dict[str, Any],
+    path_resolver: Any,
+    allowed_roots: Optional[List[Path]],
+) -> Optional[str]:
+    """The mapped path when strict media roots allow it, else an allowed fallback, else ``None``.
+
+    An unmapped path (a container path such as ``/tv/...``) is outside the roots as written but may
+    still resolve to a file inside them.
+    """
+    if _media_path_allowed(mapped_media_path, allowed_roots, f"{project_name}/{episode_name}"):
+        return mapped_media_path
+    if allowed_roots is None or path_resolver is None:
+        return None
+    return _resolve_missing_media_fallback_sync(
+        project_name,
+        episode_name,
+        raw_media_path,
+        mapped_media_path,
+        ep_meta,
+        path_resolver,
+        allowed_roots=allowed_roots,
+    )
 
 
 def _get_tools_and_config(global_config: Optional[Dict[str, Any]] = None):
@@ -370,6 +445,19 @@ def _preflight_extract_episode_sync(
     else:
         ep_meta = dict(ep_meta)
 
+    if global_config is None:
+        global_config = storage.load_global_config()
+    allowed_roots = runtime_roots(global_config)
+
+    def _require_allowed(path_value: str, *, must_exist: bool = False) -> None:
+        ok, _, reason = validate_runtime_path_in_roots(
+            path_value, allowed_roots, must_exist=must_exist, expect_dir=False
+        )
+        if not ok:
+            logger.warning("Blocked embedded extraction for %r (%s/%s): %s",
+                           path_value, project_name, episode_name, reason)
+            raise ValueError(f"Media file for episode '{episode_name}' is not allowed by strict media roots: {reason}")
+
     media_path = ep_meta.get("arr_media_path") or ep_meta.get("media_path")
     initial_media_path = media_path
     verified_entry: Optional[os.DirEntry] = None
@@ -379,8 +467,6 @@ def _preflight_extract_episode_sync(
         resolver = path_resolver
         if resolver is None:
             from integrations.path_resolver import PathResolver
-            if global_config is None:
-                global_config = storage.load_global_config()
             resolver = PathResolver(global_config.get("arr_path_mappings", []))
 
         candidate = _map_media_path_no_io(resolver, media_path) if (media_dir_entry is not None or dir_entries is not None) else None
@@ -392,6 +478,7 @@ def _preflight_extract_episode_sync(
                 verified_entry = dir_entries.get(candidate_key)
 
         if verified_entry is not None:
+            _require_allowed(candidate)
             media_path = candidate
             verified_exists = True
             if ep_meta.get("arr_media_path") != media_path:
@@ -407,6 +494,7 @@ def _preflight_extract_episode_sync(
                 verified_entry = dir_entries.get(resolved_key)
 
             if verified_entry is not None:
+                _require_allowed(resolved)
                 media_path = resolved
                 verified_exists = True
                 if ep_meta.get("arr_media_path") != media_path:
@@ -415,6 +503,7 @@ def _preflight_extract_episode_sync(
             else:
                 found = resolver.find_media_file(media_path, episode_name=episode_name)
                 if found:
+                    _require_allowed(found)
                     media_path = found
                     verified_exists = True
                     if dir_entries is not None:
@@ -423,6 +512,7 @@ def _preflight_extract_episode_sync(
                         ep_meta["arr_media_path"] = media_path
                         storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
                 elif Path(resolved).exists():
+                    _require_allowed(resolved)
                     media_path = resolved
                     verified_exists = True
                     if ep_meta.get("arr_media_path") != media_path:
@@ -436,6 +526,7 @@ def _preflight_extract_episode_sync(
                 episode_name,
                 ep_meta,
                 search_project_dir=not media_path,
+                allowed_roots=allowed_roots,
             )
             if local_found:
                 media_path = local_found
@@ -445,14 +536,11 @@ def _preflight_extract_episode_sync(
 
     if not media_path or (not verified_exists and not Path(media_path).exists()):
         raise ValueError(f"No reachable media file linked for episode '{episode_name}'.")
+    if allowed_roots is not None:
+        _require_allowed(media_path, must_exist=True)
 
     if tools is _UNSET:
-        if global_config is None:
-            tools, global_config = _get_tools_and_config()
-        else:
-            tools, global_config = _get_tools_and_config(global_config)
-    elif global_config is None:
-        global_config = storage.load_global_config()
+        tools, global_config = _get_tools_and_config(global_config)
     if not tools:
         raise ValueError("ffmpeg / ffprobe not found. Configure ffmpeg_path in Settings.")
 
@@ -529,6 +617,14 @@ async def extract_embedded_for_episode(
             raise ValueError(f"No usable subtitle track found for language '{source_lang}' in {Path(media_path).name}.")
 
     sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=chosen_track.output_format)
+    allowed_roots = await asyncio.to_thread(runtime_roots, global_config)
+    # Files are read and written through the validated path; caches and metadata keep the path as mapped.
+    ok, safe_sidecar, reason = await asyncio.to_thread(
+        validate_runtime_path_in_roots, sidecar, allowed_roots, must_exist=False, expect_dir=False
+    )
+    if not ok or safe_sidecar is None:
+        logger.warning("Blocked embedded sidecar %r (%s/%s): %s", str(sidecar), project_name, episode_name, reason)
+        raise ValueError(f"Subtitle file for episode '{episode_name}' is not allowed by strict media roots: {reason}")
 
     cache_matches = (
         (dir_index is not None or dir_files is not None or dir_entries is not None)
@@ -554,10 +650,10 @@ async def extract_embedded_for_episode(
         sidecar_exists = False
 
     if not force and sidecar_exists:
-        content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
+        content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(safe_sidecar))
         if not content:
             content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
-            await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
+            await loop.run_in_executor(None, embedded_subs.write_sidecar, safe_sidecar, content)
             wrote_sidecar = True
             sidecar_dir_entry = None
             if active_dir_entries is not None:
@@ -566,7 +662,7 @@ async def extract_embedded_for_episode(
         content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
         if not embedded_subs.looks_like_usable_sub(content, ext=chosen_track.output_format):
             raise ValueError(f"Extracted stream {chosen_track.index} [{chosen_track.output_format.upper()}] contains no dialogue events.")
-        await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
+        await loop.run_in_executor(None, embedded_subs.write_sidecar, safe_sidecar, content)
         wrote_sidecar = True
         sidecar_dir_entry = None
         if active_dir_entries is not None:
@@ -608,6 +704,8 @@ async def extract_embedded_for_episode(
         )
     else:
         scan = await loop.run_in_executor(None, scanner.scan_media_file, media_path)
+
+    scan = await asyncio.to_thread(_confine_scan, scan, allowed_roots, f"{project_name}/{episode_name}")
 
     migrated_sibling = None
     if migrate_srt and ep_meta:
@@ -683,6 +781,7 @@ def _preflight_auto_extract_episode_sync(
     prefer_ass: bool,
     force: bool,
     path_resolver: Optional[Any] = None,
+    allowed_roots: Optional[List[Path]] = None,
 ):
     ep_name = ep_info.get("name")
     meta = dict(ep_info.get("metadata") or {})
@@ -711,13 +810,22 @@ def _preflight_auto_extract_episode_sync(
             ep_name,
             meta,
             search_project_dir=False,
+            allowed_roots=allowed_roots,
         )
 
     if not raw_media_path:
         return None, None, meta, True
 
-    resolved_media_path = _map_media_path_no_io(path_resolver, raw_media_path)
-    return resolved_media_path, raw_media_path, meta, False
+    resolved_media_path = _confine_mapped_media_path_sync(
+        project_name,
+        ep_name,
+        raw_media_path,
+        _map_media_path_no_io(path_resolver, raw_media_path),
+        meta,
+        path_resolver,
+        allowed_roots,
+    )
+    return resolved_media_path, raw_media_path, meta, resolved_media_path is None
 
 
 async def auto_extract_embedded_subs_for_episodes(
@@ -753,6 +861,7 @@ async def auto_extract_embedded_subs_for_episodes(
     dir_cache = BatchDirEntryCache(scanner)
     from integrations.path_resolver import PathResolver
     path_resolver = PathResolver(global_cfg.get("arr_path_mappings", []))
+    allowed_roots = await asyncio.to_thread(runtime_roots, global_cfg)
     init_lock = asyncio.Lock()
     tools_resolved = False
     tools: Optional[embedded_subs.EmbeddedTools] = None
@@ -791,6 +900,7 @@ async def auto_extract_embedded_subs_for_episodes(
                     prefer_ass,
                     force,
                     path_resolver,
+                    allowed_roots,
                 )
                 if should_skip or not media_path or fatal_exc is not None:
                     return
@@ -816,6 +926,7 @@ async def auto_extract_embedded_subs_for_episodes(
                         meta,
                         path_resolver,
                         search_local_dirs=True,
+                        allowed_roots=allowed_roots,
                     )
                     if not fallback_media:
                         return
@@ -823,6 +934,7 @@ async def auto_extract_embedded_subs_for_episodes(
                     media_dir_entry, dir_state = await dir_cache.ensure_and_lookup(media_path)
 
                 dir_state, dir_files_snapshot, scan = await dir_cache.scan_media(media_path)
+                scan = await asyncio.to_thread(_confine_scan, scan, allowed_roots, f"{project_name}/{ep_name}")
                 dir_index = dir_state.index
                 dir_entries = dir_state.entries if dir_state.accessible else None
 

@@ -34,15 +34,32 @@ from utils.translation_rules import (  # noqa: F401 — re-exported for callers/
 
 _SPEAKER_BREAK_NOTE = ("[format] A literal \\n inside a line separates its two speakers: keep it between the same "
                        "two parts of the translation.\n")
+_ASS_SPEAKER_BREAK_NOTE = _SPEAKER_BREAK_NOTE.replace("\\n inside", "\\N inside")
 
 
 def _flatten_cue_keeping_speakers(text: str) -> str:
-    """``_flatten_cue``, but the break between the speakers of a dash-dialogue cue stays as a literal ``\\n``."""
-    from utils.cue_breaks import BREAK_TOKEN
-    from utils.subtitle_conformance import is_dash_dialogue, split_visual_lines
+    """``_flatten_cue``, but the break between the speakers of a dash-dialogue cue stays: as the
+    ``\\N`` an ASS cue is written with, otherwise as a literal ``\\n``."""
+    from utils.cue_breaks import ASS_BREAK_TOKEN, BREAK_TOKEN
+    from utils.subtitle_conformance import _detect_line_break, is_dash_dialogue, split_visual_lines
     if not text or not is_dash_dialogue(text):
         return _flatten_cue(text)
-    return BREAK_TOKEN.join(_flatten_cue(part) for part in split_visual_lines(text) if part.strip())
+    token = ASS_BREAK_TOKEN if _detect_line_break(text) == ASS_BREAK_TOKEN else BREAK_TOKEN
+    return token.join(_flatten_cue(part) for part in split_visual_lines(text) if part.strip())
+
+
+def _speaker_break_notes(lines: Sequence[str], flat_lines: Sequence[str]) -> str:
+    """The note for each kind of speaker break the numbered lines carry ("" when there is none)."""
+    from utils.subtitle_conformance import _detect_line_break, is_dash_dialogue
+    ass = srt = False
+    for line, flat in zip(lines, flat_lines):
+        if not is_dash_dialogue(line):
+            continue
+        if _detect_line_break(line) != "\n":
+            ass = True
+        elif flat != _flatten_cue(line):
+            srt = True
+    return (_SPEAKER_BREAK_NOTE if srt else "") + (_ASS_SPEAKER_BREAK_NOTE if ass else "")
 
 
 def format_speaker_hints(speakers: Sequence[str]) -> str:
@@ -244,7 +261,7 @@ def build_translation_prompt(
        10. speaker_hints       — who says which line (``format_speaker_hints``)
        11. numbered lines      — always unique
 
-    ``keep_speaker_breaks``: a two-speaker cue keeps the break between its speakers as a literal ``\\n``
+    ``keep_speaker_breaks``: a two-speaker cue keeps the break between its speakers as a literal ``\\n`` (``\\N`` in ASS)
     (the retranslation lanes, which put it back with ``utils.cue_breaks.restore_cue_breaks``).
 
     Keeping stable episode-level sections at the front maximises Gemini implicit
@@ -255,8 +272,7 @@ def build_translation_prompt(
     flatten = _flatten_cue_keeping_speakers if keep_speaker_breaks else _flatten_cue
     flat_lines = [flatten(line) for line in lines]
     numbered = "\n".join(f"{i + 1}| {line}" for i, line in enumerate(flat_lines))
-    note = _SPEAKER_BREAK_NOTE if keep_speaker_breaks and any(
-        flat != _flatten_cue(line) for flat, line in zip(flat_lines, lines)) else ""
+    note = _speaker_break_notes(lines, flat_lines) if keep_speaker_breaks else ""
     who = f"[speakers (context only)] {speaker_hints}\n" if speaker_hints else ""
     ctx = f"[prev] {context_line}\n" if context_line else ""
     la = f"[lookahead (do NOT translate)] {lookahead_line}\n" if lookahead_line else ""

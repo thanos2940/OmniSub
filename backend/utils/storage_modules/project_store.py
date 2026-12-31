@@ -307,6 +307,20 @@ def load_resolved_project_metadata(project_name: str, _seen: Optional[set] = Non
     return meta
 
 
+def load_effective_project_metadata(project_name: str) -> Dict:
+    """What translating, recovering or checking a project works with: its metadata with the parent's glossary
+    and context merged in, or its own when that cannot be resolved (``{}`` for an unknown project).
+
+    Read only: never save the result, or the inherited terms end up in the child's ``project.json``. Changes go
+    through ``load_project_metadata``.
+    """
+    from utils import storage
+
+    if storage.load_project_metadata is not load_project_metadata:   # replaced (by a test): that one is the source
+        return storage.load_project_metadata(project_name) or {}
+    return storage.load_resolved_project_metadata(project_name) or storage.load_project_metadata(project_name) or {}
+
+
 def strip_inherited_context(context_guide: Optional[str]) -> str:
     """Remove the appended parent 'Universe Context' block(s) added at resolve time,
     leaving only the child's own context. Idempotent; self-heals compounded data."""
