@@ -18,9 +18,15 @@ and the episode was re-translated forever.
 """
 
 import re
-from typing import Dict, Set
+from typing import Dict, Optional, Set, Tuple
 
-from utils.language_profiles import PROFILES, all_base_profiles
+from utils.language_profiles import (
+    LEGACY_CODE_ALIASES,
+    PROFILES,
+    all_base_profiles,
+    all_variant_profiles,
+    get_profile,
+)
 
 # Human-readable name -> ISO-639-1 code. One English name per code: reverse lookups (code -> name) use it,
 # and it is the name the settings store and the prompts say ("translating from English into Greek").
@@ -38,13 +44,26 @@ _ALIASES.update({
     "latin american spanish": "es",
 })
 
-# ISO-639-1 code -> set of lowercase filename variants used for on-disk
-# matching. Includes the 639-1 code, common 639-2 (B/T) codes, and the
-# English name, mirroring how *arr names subtitle files.
+# Lowercase code -> set of lowercase filename variants used for on-disk
+# matching. Includes the 639-1 code, common 639-2 (B/T) codes, legacy codes and the
+# English name, mirroring how *arr names subtitle files. A regional variant ("pt-br")
+# has only its own tags, so it never matches its base language or a sibling variant.
 LANG_VARIANTS: Dict[str, Set[str]] = {
     p.iso639_1: {p.iso639_1, *p.iso639_2, p.name.lower()}
     for p in all_base_profiles()
 }
+for _alias, _code in LEGACY_CODE_ALIASES.items():
+    LANG_VARIANTS[_code].add(_alias)
+_REGIONAL_VARIANTS: Dict[str, Set[str]] = {
+    p.code.lower(): {p.code.lower(), p.code.lower().replace("-", "_")}
+    for p in all_variant_profiles()
+}
+LANG_VARIANTS.update(_REGIONAL_VARIANTS)
+
+_LANG_TAG_RE = re.compile(
+    r"\.(?:" + "|".join(sorted(re.escape(t) for tags in _REGIONAL_VARIANTS.values() for t in tags)) + r"|[a-z]{2,3})$",
+    re.IGNORECASE,
+)
 
 # All known ISO-639-1 codes, for fast "is this already a code?" checks.
 _KNOWN_CODES: Set[str] = set(LANG_CODES.values())
@@ -95,17 +114,64 @@ def to_code(name_or_code: str) -> str:
     return lower[:2]
 
 
+def resolve_target_language(
+    project_target_language: Optional[str],
+    requested_lang: Optional[str] = None,
+    requested_name: Optional[str] = None,
+    *,
+    default_primary: str = "Greek",
+) -> Tuple[str, str, bool]:
+    """Resolve ``(target_code, target_name, is_primary)`` for a translation request or queue item.
+
+    Backed by ``language_profiles.get_profile`` so secondary language codes
+    without an explicit ``requested_name`` resolve to their canonical language
+    name instead of silently falling back to the project's primary language.
+    """
+    primary_raw = (project_target_language or "").strip() or default_primary
+    primary_profile = get_profile(primary_raw)
+    primary_code = primary_profile.code if primary_profile is not None else to_code(primary_raw)
+    primary_name = primary_raw
+
+    raw_lang = (requested_lang or "").strip()
+    raw_name = (requested_name or "").strip()
+
+    if not raw_lang and not raw_name:
+        return primary_code, primary_name, True
+
+    if raw_lang:
+        lang_profile = get_profile(raw_lang)
+        target_code = lang_profile.code if lang_profile is not None else raw_lang
+    else:
+        lang_profile = get_profile(raw_name)
+        target_code = lang_profile.code if lang_profile is not None else to_code(raw_name)
+
+    is_primary = target_code.lower() == primary_code.lower()
+    if is_primary:
+        return primary_code, (raw_name or primary_name), True
+
+    if raw_name:
+        target_name = raw_name
+    elif lang_profile is not None:
+        target_name = lang_profile.name
+    else:
+        target_name = target_code
+
+    return target_code, target_name, False
+
+
 def variants_for(code: str) -> Set[str]:
     """Return the lowercase filename variants for a language code."""
-    return LANG_VARIANTS.get(code, {code})
+    normalized = (code or "").strip().lower().replace("_", "-")
+    return LANG_VARIANTS.get(normalized, {normalized})
 
 
 def strip_lang_tag(stem: str) -> str:
-    """Remove a trailing 2-3 letter language tag from a filename stem.
+    """Remove a trailing language tag from a filename stem: 2-3 letters, or a known regional tag.
 
-    e.g. "Show.S01E01.en" -> "Show.S01E01"
+    e.g. "Show.S01E01.en" -> "Show.S01E01", "Show.S01E01.pt-BR" -> "Show.S01E01"
+    (a release token such as ".WEB-DL" stays)
     """
-    return re.sub(r'\.[a-z]{2,3}$', '', stem, flags=re.IGNORECASE)
+    return _LANG_TAG_RE.sub("", stem)
 
 
 # ISO 639-2/B codes that differ from the 639-2/T ones (the bibliographic codes some players and libraries prefer).

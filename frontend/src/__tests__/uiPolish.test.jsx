@@ -79,14 +79,14 @@ describe('StepProvider', () => {
         render(<StepProvider onNext={vi.fn()} onBack={vi.fn()} onSkip={vi.fn()} />);
 
         await waitFor(() => {
-            expect(screen.getByRole('radio', { name: /The Gemini API/i })).toHaveAttribute('aria-checked', 'true');
+            expect(screen.getByRole('radio', { name: /The Gemini API/i })).toBeChecked();
         });
 
         const radios = screen.getAllByRole('radio');
-        expect(radios[0]).toHaveTextContent(/The Gemini API/i);
-        expect(radios[0]).toHaveTextContent(/Recommended/i);
-        expect(radios[1]).toHaveTextContent(/An agent CLI on this machine/i);
-        expect(radios[1]).toHaveTextContent(/Advanced/i);
+        expect(radios[0].closest('label')).toHaveTextContent(/The Gemini API/i);
+        expect(radios[0].closest('label')).toHaveTextContent(/Recommended/i);
+        expect(radios[1].closest('label')).toHaveTextContent(/An agent CLI on this machine/i);
+        expect(radios[1].closest('label')).toHaveTextContent(/Advanced/i);
     });
 });
 

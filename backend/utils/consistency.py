@@ -18,17 +18,22 @@ from utils.token_helper import estimate_quarter_tokens, estimate_tokens
 from utils.translation_lookup import get_entry_translation
 
 
-def build_report(project_name: str) -> Dict:
-    meta = storage.load_project_metadata(project_name) or {}
-    terms = [
-        t
-        for t in (meta.get("glossary") or {}).get("terms", []) or []
-        if t.get("term")
-        and t.get("translation")
-        and not t.get("keep_original", False)
-        and not (t.get("sense") or "").strip()
-    ]
-    if not terms:
+def _ledger_terms_from_response(text: str) -> Optional[list]:
+    """The term list of the first JSON object that has one under ``t`` or ``terms``, else ``None``."""
+    from utils.llm_utils import iter_parsed_json_spans
+    for parsed in iter_parsed_json_spans(text):
+        if not isinstance(parsed, dict):
+            continue
+        for key in ("t", "terms"):
+            if isinstance(parsed.get(key), list):
+                return parsed[key]
+    return None
+
+
+def build_report(project_name: str, vocab: Optional[Set[str]] = None) -> Dict:
+    meta = storage.load_effective_project_metadata(project_name)
+    raw_terms = (meta.get("glossary") or {}).get("terms", []) or []
+    if not raw_terms:
         return {"terms": [], "count": 0}
 
     target_lang = meta.get("target_language", "Greek")
@@ -37,18 +42,22 @@ def build_report(project_name: str) -> Dict:
     morphology_normalization = config.get("morphology_normalization", True)
     morphology_stemming = config.get("morphology_stemming", True)
 
-    from utils.text_normalize import GlossaryTermIndex
+    from utils.glossary_enforcer import build_glossary_matcher_index
 
-    term_index = GlossaryTermIndex(
-        [(t["term"], t["translation"]) for t in terms],
-        source_lang="English",
+    active_entries, term_index = build_glossary_matcher_index(
+        raw_terms,
         target_lang=target_lang,
         normalization=morphology_normalization,
         stemming=morphology_stemming,
-        case_sensitive=[bool(t.get("case_sensitive", False)) for t in terms],
+        vocab=vocab,
     )
+    if not active_entries or term_index is None:
+        return {"terms": [], "count": 0}
 
-    agg = {t["term"]: {"canonical": t["translation"], "occurrences": 0, "with_canonical": 0, "drift": []} for t in terms}
+    agg = {
+        src: {"canonical": tgt, "occurrences": 0, "with_canonical": 0, "drift": []}
+        for src, tgt, _ in active_entries
+    }
 
     for ep in storage.list_translated_episodes(project_name):
         data = storage.load_episode(project_name, ep)
@@ -70,7 +79,7 @@ def build_report(project_name: str) -> Dict:
 
             prepared_target = term_index.prepare_target(tr)
             for idx in matched_indices:
-                src = terms[idx]["term"]
+                src = active_entries[idx][0]
                 a = agg[src]
                 a["occurrences"] += 1
                 if term_index.target_contains(prepared_target, idx):
@@ -363,11 +372,40 @@ def _stratified_sample_indices(indices: List[int], max_samples: int) -> List[int
     return [indices[round(i * step)] for i in range(max_samples)]
 
 
+# Maximum token length emitted by `_extract_ngrams_with_caps` (1-to-3-grams).
+_MAX_NGRAM_TOKENS = 3
+
+
 def _is_sub_ngram(shorter: str, longer: str) -> bool:
     """Return True if `shorter` is a strict contiguous token sub-phrase of `longer`."""
     if len(shorter) >= len(longer):
         return False
     return f" {shorter} " in f" {longer} "
+
+
+def _build_excluded_sub_ngrams(
+    normalized_excluded: Set[str],
+    max_ngram_tokens: int = _MAX_NGRAM_TOKENS,
+) -> Set[str]:
+    """Expand normalized excluded terms into a set containing each term and all
+    contiguous 1-to-`max_ngram_tokens` space-delimited sub-phrases for O(1) lookup.
+    """
+    excluded_sub_ngrams: Set[str] = set()
+    for ex in normalized_excluded:
+        if not ex:
+            continue
+        excluded_sub_ngrams.add(ex)
+        parts = ex.split(" ")
+        num_parts = len(parts)
+        for i in range(num_parts):
+            upper = min(num_parts, i + max_ngram_tokens)
+            phrase = parts[i]
+            if phrase:
+                excluded_sub_ngrams.add(phrase)
+            for j in range(i + 1, upper):
+                phrase = f"{phrase} {parts[j]}"
+                excluded_sub_ngrams.add(phrase)
+    return excluded_sub_ngrams
 
 
 def _normalize_term_key(term: str) -> str:
@@ -416,15 +454,20 @@ def _select_ledger_candidates(
     if reconcile_max_terms <= 0 or not parsed_srt:
         return []
 
-    normalized_excluded: Set[str] = set()
+    excluded_sub_ngrams: Set[str] = set()
     if excluded_terms:
+        normalized_excluded: Set[str] = set()
         for t in excluded_terms:
             if not t:
                 continue
             norm = _normalize_term_key(t)
             if norm:
                 normalized_excluded.add(norm)
-            normalized_excluded.add(t.strip().lower())
+            stripped = t.strip().lower()
+            if stripped:
+                normalized_excluded.add(stripped)
+        if normalized_excluded:
+            excluded_sub_ngrams = _build_excluded_sub_ngrams(normalized_excluded)
 
     ngram_to_lines: Dict[str, List[int]] = {}
     ngram_mid_cap_counts: Dict[str, int] = {}
@@ -458,15 +501,12 @@ def _select_ledger_candidates(
     denom_ratio = max(reconcile_max_doc_freq_ratio, 0.01)
 
     for ng, line_indices in ngram_to_lines.items():
-        if normalized_excluded and (
-            ng in normalized_excluded
-            or any(_is_sub_ngram(ng, ex) for ex in normalized_excluded)
-        ):
-            continue
         freq = len(line_indices)
         if freq < reconcile_min_freq:
             continue
         if max_allowed_lines is not None and freq > max_allowed_lines:
+            continue
+        if excluded_sub_ngrams and ng in excluded_sub_ngrams:
             continue
 
         word_count = ng.count(" ") + 1
@@ -754,7 +794,7 @@ async def build_intra_episode_ledger(
         else reconcile_prompt_token_budget
     )
 
-    proj_meta = project_meta if project_meta is not None else (storage.load_project_metadata(project_name) or {})
+    proj_meta = project_meta if project_meta is not None else storage.load_effective_project_metadata(project_name)
     glossary_terms = {
         t.get("term", "").strip().lower(): (t.get("translation") or "").strip()
         for t in (proj_meta.get("glossary") or {}).get("terms", []) or []
@@ -824,30 +864,11 @@ async def build_intra_episode_ledger(
             role="consistency",
         )
 
-        import json
         from utils.structured_output import strip_reasoning_blocks
-        clean_text = strip_reasoning_blocks(response_text)
-
-        clean_candidate = clean_text.strip()
-        if clean_candidate.startswith("```json"):
-            clean_candidate = clean_candidate[7:]
-        elif clean_candidate.startswith("```"):
-            clean_candidate = clean_candidate[3:]
-        if clean_candidate.endswith("```"):
-            clean_candidate = clean_candidate[:-3]
-        clean_candidate = clean_candidate.strip()
-
-        match = re.search(r'(\{.*\})|(\[.*\])', clean_candidate, re.DOTALL)
-        if match:
-            clean_candidate = match.group(0)
-
-        parsed = json.loads(clean_candidate)
-        if not isinstance(parsed, dict):
-            return []
-        terms_data = parsed.get("t")
+        terms_data = _ledger_terms_from_response(strip_reasoning_blocks(response_text))
         if terms_data is None:
-            terms_data = parsed.get("terms", [])
-        if not isinstance(terms_data, list):
+            import logging
+            logging.getLogger(__name__).warning("No consistency ledger found in the model response.")
             return []
 
         drift_findings = []

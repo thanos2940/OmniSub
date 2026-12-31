@@ -406,3 +406,94 @@ class TestThreeSyllableRule:
     def test_the_style_rule_says_so(self):
         guide = build_style_guide("Greek", japanese_work=True)
         assert "Ινόσουκε" in guide and "third syllable from the end" in guide and "Ίνοσουκε is" not in guide
+
+
+class TestGlossaryGreekTonosSync:
+    """P2-6: Safe zero-token glossary Greek tonos sync."""
+
+    GLOSSARY = {
+        "terms": [
+            {"term": "Frieren", "translation": "Φρίρεν", "type": "character"},
+            {"term": "Maomao", "translation": "Μάομαο", "type": "character"},
+            {"term": "Himmel", "translation": "Χίμελ"},
+            {"term": "law", "translation": "νόμος"},
+            {"term": "Daskalos", "translation": "Δάσκαλος", "type": "character"},
+        ]
+    }
+
+    def test_fixes_misaccented_and_unaccented_anime_names(self):
+        from utils.text_normalize import sync_glossary_greek_tonos
+
+        assert sync_glossary_greek_tonos(
+            "Frieren left early.", "Η Φριρέν έφυγε νωρίς.", self.GLOSSARY, "el"
+        ) == "Η Φρίρεν έφυγε νωρίς."
+        assert sync_glossary_greek_tonos(
+            "Frieren's staff glowed.", "Το ραβδί της Φριρεν έλαμψε.", self.GLOSSARY, "el"
+        ) == "Το ραβδί της Φρίρεν έλαμψε."
+        assert sync_glossary_greek_tonos(
+            "Maomao smiled at Himmel.", "Η Μαομάο χαμογέλασε στον Χιμέλ.", self.GLOSSARY, "el-GR"
+        ) == "Η Μάομαο χαμογέλασε στον Χίμελ."
+        # Preserves HTML and ASS markup
+        assert sync_glossary_greek_tonos(
+            "<i>Frieren</i>!", r"{\an8}<i>Φριρέν</i>!", self.GLOSSARY, "ell"
+        ) == r"{\an8}<i>Φρίρεν</i>!"
+
+    def test_idempotent_on_already_correct_text(self):
+        from utils.text_normalize import sync_glossary_greek_tonos
+
+        once = sync_glossary_greek_tonos(
+            "Frieren met Maomao.", "Η Φριρέν συνάντησε τη Μαομάο.", self.GLOSSARY, "el"
+        )
+        assert once == "Η Φρίρεν συνάντησε τη Μάομαο."
+        assert sync_glossary_greek_tonos("Frieren met Maomao.", once, self.GLOSSARY, "el") == once
+
+    def test_protects_minimal_pairs_nomos_and_ambiguous_entries(self):
+        from utils.text_normalize import sync_glossary_greek_tonos
+
+        # Common lowercase noun entry ("νόμος") never touches "νομός" or "Νομός"
+        assert sync_glossary_greek_tonos(
+            "The law of the prefecture.", "Ο νομός έχει νόμο.", self.GLOSSARY, "el"
+        ) == "Ο νομός έχει νόμο."
+        assert sync_glossary_greek_tonos(
+            "Law in Attica.", "Νομός Αττικής.", self.GLOSSARY, "el"
+        ) == "Νομός Αττικής."
+
+        # Two glossary targets sharing the same unaccented form ("νομος") are ambiguous -> skipped
+        colliding = {
+            "terms": [
+                {"term": "NomosA", "translation": "Νόμος", "type": "location"},
+                {"term": "NomosB", "translation": "Νομός", "type": "location"},
+            ]
+        }
+        assert sync_glossary_greek_tonos(
+            "NomosA arrived.", "Ο Νομός έφτασε.", colliding, "el"
+        ) == "Ο Νομός έφτασε."
+
+    def test_skips_all_caps_double_accent_enclitics_missing_source_and_non_greek(self):
+        from utils.text_normalize import sync_glossary_greek_tonos
+
+        # ALL-CAPS never gets tonos added
+        assert sync_glossary_greek_tonos(
+            "FRIEREN!", "ΦΡΙΡΕΝ!", self.GLOSSARY, "el"
+        ) == "ΦΡΙΡΕΝ!"
+
+        # Double-accent enclitic stress (e.g. "ο Δάσκαλός μου") is never corrupted
+        assert sync_glossary_greek_tonos(
+            "Daskalos is here.", "Ο Δάσκαλός μου είναι εδώ.", self.GLOSSARY, "el"
+        ) == "Ο Δάσκαλός μου είναι εδώ."
+
+        # Source cue missing the glossary term (or only substring match) -> untouched
+        assert sync_glossary_greek_tonos(
+            "She left early.", "Η Φριρέν έφυγε νωρίς.", self.GLOSSARY, "el"
+        ) == "Η Φριρέν έφυγε νωρίς."
+        assert sync_glossary_greek_tonos(
+            "Unfrierened lands.", "Η Φριρέν έφυγε.", self.GLOSSARY, "el"
+        ) == "Η Φριρέν έφυγε."
+
+        # Non-Greek targets -> untouched
+        assert sync_glossary_greek_tonos(
+            "Frieren left.", "Η Φριρέν έφυγε.", self.GLOSSARY, "es"
+        ) == "Η Φριρέν έφυγε."
+        assert sync_glossary_greek_tonos(
+            "Frieren left.", "Η Φριρέν έφυγε.", self.GLOSSARY, ""
+        ) == "Η Φριρέν έφυγε."

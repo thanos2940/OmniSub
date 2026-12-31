@@ -246,6 +246,7 @@ _ALLOWED_ITEM_COLUMNS = frozenset({
     "id", "project_name", "episode_name", "priority", "status",
     "attempts", "last_error", "created_at", "started_at", "completed_at",
     "next_retry_at", "options", "logs", "kind", "review_count", "lang",
+    "updated_at",
 })
 _DEFAULT_SUMMARY_COLUMNS = (
     "id", "project_name", "episode_name", "priority", "status",
@@ -257,6 +258,8 @@ _DEFAULT_BATCH_ITEM_COLUMNS = ("id", "status", "episode_name", "project_name")
 _DEFAULT_EPISODE_LOOKUP_COLUMNS = (
     "id", "project_name", "episode_name", "status", "completed_at", "last_error", "kind",
 )
+# Rows per INSERT of enqueue_many: nine values each, below the 999 per statement that older SQLite builds allow.
+_ENQUEUE_CHUNK = 100
 
 # SQLite's built-in NOCASE collation folds only ASCII A-Z to a-z.
 _ASCII_UPPER_TO_LOWER = str.maketrans(
@@ -277,10 +280,25 @@ _queue_state_version_lock = threading.Lock()
 _queue_state_version = 0
 
 
-def get_queue_state_version() -> int:
-    """Return the monotonic in-process queue mutation counter."""
+def get_queue_state_version(db_path: Optional[Path] = None) -> int:
+    """Return a monotonic queue mutation counter combining in-process and SQLite trigger versions."""
     with _queue_state_version_lock:
-        return _queue_state_version
+        in_proc = _queue_state_version
+    db_ver = 0
+    target = db_path if db_path is not None else DB_FILE
+    try:
+        target_path = Path(target)
+        if target_path.exists():
+            q = TranslationQueue(db_path=target_path)
+            with q._conn() as conn:
+                row = conn.execute(
+                    "SELECT value FROM queue_meta WHERE key = 'state_version'"
+                ).fetchone()
+                if row is not None:
+                    db_ver = int(row[0] or 0)
+    except Exception:
+        pass
+    return in_proc + db_ver
 
 
 def _bump_queue_state_version() -> int:
@@ -381,11 +399,12 @@ class TranslationQueue:
                     kind TEXT NOT NULL DEFAULT 'translation',
                     review_count INTEGER NOT NULL DEFAULT 0,
                     lang TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT,
                     UNIQUE(project_name, episode_name, lang, kind)
                 )
             """)
 
-            # Dynamically add columns if they don't exist (older DBs)
+            # Dynamically add prerequisite columns if they don't exist (older DBs)
             cursor = conn.execute("PRAGMA table_info(translation_queue)")
             columns = [row["name"] for row in cursor.fetchall()]
             if "options" not in columns:
@@ -398,31 +417,40 @@ class TranslationQueue:
                 # Lines flagged needs_review (gaps + quality flags) on the last completed
                 # run, so the UI can distinguish a clean completion from a flagged one.
                 conn.execute("ALTER TABLE translation_queue ADD COLUMN review_count INTEGER NOT NULL DEFAULT 0")
-            if "updated_at" not in columns:
-                conn.execute("ALTER TABLE translation_queue ADD COLUMN updated_at TEXT")
+
+            has_updated_at = "updated_at" in columns
+
+            # Run table-rebuild migrations BEFORE adding updated_at (and include updated_at
+            # in the rebuilt DDL) so upgrading any legacy DB never drops updated_at or triggers.
             if "lang" not in columns:
-                # Rebuild to add the lang column AND widen UNIQUE to include it (Plan 15).
+                # Rebuild to add the lang column AND widen UNIQUE to include lang + kind (Plan 15).
                 # SQLite can't alter a UNIQUE constraint in place, so recreate + copy.
+                updated_at_expr = "updated_at" if has_updated_at else "NULL"
                 conn.executescript(
-                    """
+                    f"""
                     CREATE TABLE translation_queue_new (
                         id TEXT PRIMARY KEY, project_name TEXT NOT NULL, episode_name TEXT NOT NULL,
                         priority INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                         last_error TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
                         next_retry_at TEXT, options TEXT, logs TEXT, kind TEXT NOT NULL DEFAULT 'translation',
                         review_count INTEGER NOT NULL DEFAULT 0,
-                        lang TEXT NOT NULL DEFAULT '', UNIQUE(project_name, episode_name, lang)
+                        lang TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT,
+                        UNIQUE(project_name, episode_name, lang, kind)
                     );
                     INSERT INTO translation_queue_new
                         (id, project_name, episode_name, priority, status, attempts, last_error,
-                         created_at, started_at, completed_at, next_retry_at, options, logs, kind, lang)
+                         created_at, started_at, completed_at, next_retry_at, options, logs, kind,
+                         review_count, lang, updated_at)
                         SELECT id, project_name, episode_name, priority, status, attempts, last_error,
-                               created_at, started_at, completed_at, next_retry_at, options, logs, kind, ''
+                               created_at, started_at, completed_at, next_retry_at, options, logs, kind,
+                               review_count, '', {updated_at_expr}
                         FROM translation_queue;
                     DROP TABLE translation_queue;
                     ALTER TABLE translation_queue_new RENAME TO translation_queue;
                     """
                 )
+                has_updated_at = True
 
             # Widen UNIQUE to include `kind`. Without it an extraction row and a
             # translation row for the same episode collide, and enqueue()'s
@@ -432,28 +460,36 @@ class TranslationQueue:
             # constraint in place, so recreate + copy (same pattern as the lang
             # migration above). Idempotent via the index inspection.
             if "kind" not in _unique_index_columns(conn):
+                updated_at_expr = "updated_at" if has_updated_at else "NULL"
                 conn.executescript(
-                    """
+                    f"""
                     CREATE TABLE translation_queue_kindmig (
                         id TEXT PRIMARY KEY, project_name TEXT NOT NULL, episode_name TEXT NOT NULL,
                         priority INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                         last_error TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
                         next_retry_at TEXT, options TEXT, logs TEXT, kind TEXT NOT NULL DEFAULT 'translation',
                         review_count INTEGER NOT NULL DEFAULT 0, lang TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT,
                         UNIQUE(project_name, episode_name, lang, kind)
                     );
                     INSERT INTO translation_queue_kindmig
                         (id, project_name, episode_name, priority, status, attempts, last_error,
                          created_at, started_at, completed_at, next_retry_at, options, logs, kind,
-                         review_count, lang)
+                         review_count, lang, updated_at)
                         SELECT id, project_name, episode_name, priority, status, attempts, last_error,
                                created_at, started_at, completed_at, next_retry_at, options, logs, kind,
-                               review_count, lang
+                               review_count, lang, {updated_at_expr}
                         FROM translation_queue;
                     DROP TABLE translation_queue;
                     ALTER TABLE translation_queue_kindmig RENAME TO translation_queue;
                     """
                 )
+                has_updated_at = True
+
+            # Add updated_at after all table rebuilds so no migration can ever drop it.
+            post_columns = [row["name"] for row in conn.execute("PRAGMA table_info(translation_queue)").fetchall()]
+            if "updated_at" not in post_columns:
+                conn.execute("ALTER TABLE translation_queue ADD COLUMN updated_at TEXT")
 
             # Ensure case-insensitive unique index across project and episode names (Plan BE-P1-02)
             conn.execute(
@@ -499,6 +535,39 @@ class TranslationQueue:
                 "ON translation_queue (kind, project_name COLLATE NOCASE, status) "
                 "WHERE status IN ('pending', 'queued', 'running')"
             )
+
+            # Monotonic DB-level queue version table & triggers (created AFTER table rebuilds)
+            # so any mutation (including raw SQL updates) bumps the version in the same transaction.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS queue_meta (
+                    key TEXT PRIMARY KEY,
+                    value INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            conn.execute(
+                "INSERT OR IGNORE INTO queue_meta (key, value) VALUES ('state_version', 0)"
+            )
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS trg_tq_state_version_ins
+                AFTER INSERT ON translation_queue
+                BEGIN
+                    UPDATE queue_meta SET value = value + 1 WHERE key = 'state_version';
+                END
+            """)
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS trg_tq_state_version_upd
+                AFTER UPDATE ON translation_queue
+                BEGIN
+                    UPDATE queue_meta SET value = value + 1 WHERE key = 'state_version';
+                END
+            """)
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS trg_tq_state_version_del
+                AFTER DELETE ON translation_queue
+                BEGIN
+                    UPDATE queue_meta SET value = value + 1 WHERE key = 'state_version';
+                END
+            """)
 
             # Create job_history table
             conn.execute("""
@@ -567,72 +636,89 @@ class TranslationQueue:
         max_retries = 5
         for attempt in range(max_retries):
             try:
-                try:
-                    with self._conn() as conn:
-                        conn.execute(
-                            """
-                            INSERT INTO translation_queue
-                            (id, project_name, episode_name, priority, status, created_at, options, lang, kind, next_retry_at)
-                            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
-                            """,
-                            (item_id, project_name, episode_name, priority, now_str, options_str, lang, kind, next_retry_at)
-                        )
-                        conn.commit()
-                        return item_id
-                except sqlite3.IntegrityError:
-                    # Already enqueued, check if failed/paused/cancelled to reset back to pending
-                    with self._conn() as conn:
-                        cursor = conn.execute(
-                            "SELECT id, status FROM translation_queue WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE AND lang = ? AND kind = ?",
-                            (project_name, episode_name, lang, kind)
-                        )
-                        row = cursor.fetchone()
-                        existing_id = row["id"] if row else item_id
-                        existing_status = row["status"] if row else None
+                with self._conn() as conn:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        mutated = False
+                        try:
+                            conn.execute(
+                                """
+                                INSERT INTO translation_queue
+                                (id, project_name, episode_name, priority, status, created_at, options, lang, kind, next_retry_at)
+                                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                                """,
+                                (item_id, project_name, episode_name, priority, now_str, options_str, lang, kind, next_retry_at)
+                            )
+                            result_id = item_id
+                            mutated = True
+                        except sqlite3.IntegrityError:
+                            # Already enqueued; inspect status atomically under BEGIN IMMEDIATE.
+                            cursor = conn.execute(
+                                "SELECT id, status FROM translation_queue "
+                                "WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE "
+                                "AND lang = ? AND kind = ?",
+                                (project_name, episode_name, lang, kind)
+                            )
+                            row = cursor.fetchone()
+                            existing_id = row["id"] if row else item_id
+                            existing_status = row["status"] if row else None
+                            result_id = existing_id
 
-                        if existing_status == QUEUE_STATUS_QUEUED:
-                            # Run Now row (priority 10, ordered first): keep its status and
-                            # priority, take the new options only.
-                            if options_str is not None:
-                                conn.execute(
-                                    "UPDATE translation_queue SET options = ? WHERE id = ? AND status = 'queued'",
-                                    (options_str, existing_id)
-                                )
-                                conn.commit()
-                            return existing_id
-
-                        # A postponed row stays postponed for automatic work (webhook, sync,
-                        # backlog, tier-mapped priorities); only an explicit request revives it.
-                        resettable = "'completed', 'failed', 'cancelled', 'paused_daily_limit', 'pending'"
-                        if priority in EXPLICIT_PRIORITIES or (options or {}).get("force"):
-                            resettable += ", 'postponed'"
-
-                        new_rank = -3 if priority == PRIORITY_RUN_NOW else (-2 if priority == PRIORITY_MANUAL else priority)
-                        conn.execute(
-                            f"""
-                            UPDATE translation_queue
-                            SET priority = CASE
-                                    WHEN status = 'pending' THEN (
-                                        CASE WHEN (CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END) <= ?
-                                             THEN priority ELSE ? END
+                            if existing_status == QUEUE_STATUS_RUNNING:
+                                # Never overwrite a running row.
+                                pass
+                            elif existing_status == QUEUE_STATUS_QUEUED:
+                                # Run Now row (priority 10, ordered first): keep its status and
+                                # priority, take the new options only.
+                                if options_str is not None:
+                                    cur = conn.execute(
+                                        "UPDATE translation_queue SET options = ? WHERE id = ? AND status = 'queued'",
+                                        (options_str, existing_id)
                                     )
-                                    ELSE ?
-                                END,
-                                status = 'pending',
-                                next_retry_at = ?,
-                                attempts = 0,
-                                options = COALESCE(?, options),
-                                started_at = NULL,
-                                completed_at = NULL,
-                                last_error = NULL,
-                                logs = NULL
-                            WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE AND lang = ? AND kind = ?
-                              AND status IN ({resettable})
-                            """,
-                            (new_rank, priority, priority, next_retry_at, options_str, project_name, episode_name, lang, kind)
-                        )
+                                    mutated = cur.rowcount > 0
+                            elif row is not None:
+                                # A postponed row stays postponed for automatic work (webhook, sync,
+                                # backlog, tier-mapped priorities); only an explicit request revives it.
+                                resettable = "'completed', 'failed', 'cancelled', 'paused_daily_limit', 'pending'"
+                                if priority in EXPLICIT_PRIORITIES or (options or {}).get("force"):
+                                    resettable += ", 'postponed'"
+
+                                new_rank = -3 if priority == PRIORITY_RUN_NOW else (-2 if priority == PRIORITY_MANUAL else priority)
+                                cur = conn.execute(
+                                    f"""
+                                    UPDATE translation_queue
+                                    SET priority = CASE
+                                            WHEN status = 'pending' THEN (
+                                                CASE WHEN (CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END) <= ?
+                                                     THEN priority ELSE ? END
+                                            )
+                                            ELSE ?
+                                        END,
+                                        status = 'pending',
+                                        next_retry_at = ?,
+                                        attempts = 0,
+                                        options = COALESCE(?, options),
+                                        started_at = NULL,
+                                        completed_at = NULL,
+                                        last_error = NULL,
+                                        logs = NULL
+                                    WHERE id = ?
+                                      AND status IN ({resettable})
+                                      AND status != 'running'
+                                    """,
+                                    (new_rank, priority, priority, next_retry_at, options_str, existing_id)
+                                )
+                                mutated = cur.rowcount > 0
                         conn.commit()
-                        return existing_id
+                    except Exception:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+                if mutated:
+                    self._changed("enqueue")
+                return result_id
             except sqlite3.OperationalError as e:
                 if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < max_retries - 1:
                     time.sleep(0.1 * (2 ** attempt) + random.uniform(0.02, 0.1))
@@ -642,10 +728,10 @@ class TranslationQueue:
     def enqueue_many(self, items: Sequence[Dict[str, Any]]) -> List[str]:
         """Enqueue multiple items inside a single SQLite transaction.
 
-        Preserves the exact conflict semantics of ``enqueue`` (``COLLATE NOCASE`` matching,
-        ``QUEUE_STATUS_QUEUED`` preservation, ``postponed`` protection for non-explicit
-        priorities, priority ranking, ``options`` coalescing, and busy-lock retries) while
-        committing once for the entire batch.
+        New rows go in with one INSERT per ``_ENQUEUE_CHUNK`` items. Items that are already in the queue, or come
+        twice in the batch, keep the exact conflict semantics of ``enqueue`` (``COLLATE NOCASE`` matching,
+        ``QUEUE_STATUS_QUEUED`` preservation, ``postponed`` protection for non-explicit priorities, priority
+        ranking, ``options`` coalescing, and busy-lock retries). The whole batch commits once.
         """
         if not items:
             return []
@@ -681,6 +767,30 @@ class TranslationQueue:
                         conn.rollback()
                     conn.execute("BEGIN IMMEDIATE")
                     try:
+                        # A row that conflicts is skipped here and gets the conflict rules below.
+                        inserted: Set[str] = set()
+                        for start in range(0, len(prepared), _ENQUEUE_CHUNK):
+                            chunk = prepared[start:start + _ENQUEUE_CHUNK]
+                            values: List[Any] = []
+                            for (item_id, project_name, episode_name, priority, options_str, _, lang, kind,
+                                 next_retry_at) in chunk:
+                                values += (item_id, project_name, episode_name, priority, now_str, options_str,
+                                           lang, kind, next_retry_at)
+                            cursor = conn.execute(
+                                "INSERT OR IGNORE INTO translation_queue "
+                                "(id, project_name, episode_name, priority, status, created_at, options, lang, kind, next_retry_at) "
+                                "VALUES " + ", ".join(["(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)"] * len(chunk)),
+                                values,
+                            )
+                            chunk_ids = [prepared_item[0] for prepared_item in chunk]
+                            if cursor.rowcount == len(chunk):
+                                inserted.update(chunk_ids)
+                            else:
+                                inserted.update(r["id"] for r in conn.execute(
+                                    f"SELECT id FROM translation_queue WHERE id IN ({','.join('?' * len(chunk_ids))})",
+                                    chunk_ids,
+                                ).fetchall())
+
                         result_ids: List[str] = []
                         for (
                             item_id,
@@ -693,96 +803,86 @@ class TranslationQueue:
                             kind,
                             next_retry_at,
                         ) in prepared:
-                            try:
-                                conn.execute(
-                                    """
-                                    INSERT INTO translation_queue
-                                    (id, project_name, episode_name, priority, status, created_at, options, lang, kind, next_retry_at)
-                                    VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
-                                    """,
-                                    (
-                                        item_id,
-                                        project_name,
-                                        episode_name,
-                                        priority,
-                                        now_str,
-                                        options_str,
-                                        lang,
-                                        kind,
-                                        next_retry_at,
-                                    ),
-                                )
+                            if item_id in inserted:
                                 result_ids.append(item_id)
-                            except sqlite3.IntegrityError:
-                                cursor = conn.execute(
-                                    "SELECT id, status FROM translation_queue "
-                                    "WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE "
-                                    "AND lang = ? AND kind = ?",
-                                    (project_name, episode_name, lang, kind),
-                                )
-                                row = cursor.fetchone()
-                                existing_id = row["id"] if row else item_id
-                                existing_status = row["status"] if row else None
+                                continue
 
-                                if existing_status == QUEUE_STATUS_QUEUED:
-                                    if options_str is not None:
-                                        conn.execute(
-                                            "UPDATE translation_queue SET options = ? WHERE id = ? AND status = 'queued'",
-                                            (options_str, existing_id),
-                                        )
-                                    result_ids.append(existing_id)
-                                    continue
+                            cursor = conn.execute(
+                                "SELECT id, status FROM translation_queue "
+                                "WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE "
+                                "AND lang = ? AND kind = ?",
+                                (project_name, episode_name, lang, kind),
+                            )
+                            row = cursor.fetchone()
+                            existing_id = row["id"] if row else item_id
+                            existing_status = row["status"] if row else None
 
-                                resettable = "'completed', 'failed', 'cancelled', 'paused_daily_limit', 'pending'"
-                                if priority in EXPLICIT_PRIORITIES or (options or {}).get("force"):
-                                    resettable += ", 'postponed'"
-
-                                new_rank = (
-                                    -3
-                                    if priority == PRIORITY_RUN_NOW
-                                    else (-2 if priority == PRIORITY_MANUAL else priority)
-                                )
-                                conn.execute(
-                                    f"""
-                                    UPDATE translation_queue
-                                    SET priority = CASE
-                                            WHEN status = 'pending' THEN (
-                                                CASE WHEN (CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END) <= ?
-                                                     THEN priority ELSE ? END
-                                            )
-                                            ELSE ?
-                                        END,
-                                        status = 'pending',
-                                        next_retry_at = ?,
-                                        attempts = 0,
-                                        options = COALESCE(?, options),
-                                        started_at = NULL,
-                                        completed_at = NULL,
-                                        last_error = NULL,
-                                        logs = NULL
-                                    WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE
-                                      AND lang = ? AND kind = ?
-                                      AND status IN ({resettable})
-                                    """,
-                                    (
-                                        new_rank,
-                                        priority,
-                                        priority,
-                                        next_retry_at,
-                                        options_str,
-                                        project_name,
-                                        episode_name,
-                                        lang,
-                                        kind,
-                                    ),
-                                )
+                            if existing_status == QUEUE_STATUS_RUNNING:
                                 result_ids.append(existing_id)
+                                continue
+
+                            if existing_status == QUEUE_STATUS_QUEUED:
+                                if options_str is not None:
+                                    conn.execute(
+                                        "UPDATE translation_queue SET options = ? WHERE id = ? AND status = 'queued'",
+                                        (options_str, existing_id),
+                                    )
+                                result_ids.append(existing_id)
+                                continue
+
+                            resettable = "'completed', 'failed', 'cancelled', 'paused_daily_limit', 'pending'"
+                            if priority in EXPLICIT_PRIORITIES or (options or {}).get("force"):
+                                resettable += ", 'postponed'"
+
+                            new_rank = (
+                                -3
+                                if priority == PRIORITY_RUN_NOW
+                                else (-2 if priority == PRIORITY_MANUAL else priority)
+                            )
+                            conn.execute(
+                                f"""
+                                UPDATE translation_queue
+                                SET priority = CASE
+                                        WHEN status = 'pending' THEN (
+                                            CASE WHEN (CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END) <= ?
+                                                 THEN priority ELSE ? END
+                                        )
+                                        ELSE ?
+                                    END,
+                                    status = 'pending',
+                                    next_retry_at = ?,
+                                    attempts = 0,
+                                    options = COALESCE(?, options),
+                                    started_at = NULL,
+                                    completed_at = NULL,
+                                    last_error = NULL,
+                                    logs = NULL
+                                WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE
+                                  AND lang = ? AND kind = ?
+                                  AND status IN ({resettable})
+                                  AND status != 'running'
+                                """,
+                                (
+                                    new_rank,
+                                    priority,
+                                    priority,
+                                    next_retry_at,
+                                    options_str,
+                                    project_name,
+                                    episode_name,
+                                    lang,
+                                    kind,
+                                ),
+                            )
+                            result_ids.append(existing_id)
                         conn.commit()
-                        return result_ids
                     except Exception:
                         if conn.in_transaction:
                             conn.rollback()
                         raise
+                if result_ids:
+                    self._changed("enqueue_many")
+                return result_ids
             except sqlite3.OperationalError as e:
                 if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < max_retries - 1:
                     time.sleep(0.1 * (2 ** attempt) + random.uniform(0.02, 0.1))
@@ -1091,6 +1191,18 @@ class TranslationQueue:
             conn.commit()
         if status is not None:
             self._changed("update_status")
+        if status == "completed" and review_count is not _UNSET:
+            self._review_changed(item_id, review_count)
+
+    @staticmethod
+    def _review_changed(item_id: str, review_count: Any) -> None:
+        """Tell the UI a finished translation changed the lines to review, also when none are left (best effort)."""
+        try:
+            from utils.event_broadcaster import broadcast_event
+            broadcast_event("review_updated", {"reason": "translation_completed", "queue_id": item_id,
+                                               "review_count": review_count})
+        except Exception:
+            pass
 
     def _changed(self, reason: str) -> None:
         """Tell the UI the queue changed (coalesced; best effort)."""
@@ -1823,6 +1935,8 @@ class TranslationQueue:
                 conn.execute("UPDATE translation_queue SET options = ? WHERE id = ?", (_json.dumps(opts), row["id"]))
                 changed += 1
             conn.commit()
+        if changed > 0:
+            self._changed("release_agent_items")
         return changed
 
     def cancel_all(self, status: Optional[str] = None) -> int:
@@ -1885,6 +1999,7 @@ class TranslationQueue:
                     "UPDATE translation_queue SET status = 'pending', next_retry_at = NULL WHERE status = 'paused_daily_limit'"
                 )
                 conn.commit()
+            self._changed("unpause_daily_limit_items")
             return
 
         import json
@@ -2009,6 +2124,82 @@ class TranslationQueue:
             conn.commit()
             self._changed("reset_orphaned_running")
             return cursor.rowcount
+
+    def requeue_interrupted_item(self, item_id: str, logs: Any = _UNSET) -> bool:
+        """Atomically return one interrupted model-worker item to 'pending', decrementing attempts in SQL.
+
+        Guards ``status = 'running'`` and ``options.agent_task_id == ''`` so user cancellations,
+        completions, and active agent claims are never clobbered and repeated calls never
+        double-decrement ``attempts``.
+        """
+        set_parts = [
+            "status = 'pending'",
+            "started_at = NULL",
+            "attempts = MAX(0, attempts - 1)",
+        ]
+        params: List[Any] = []
+        if logs is not _UNSET:
+            set_parts.append("logs = ?")
+            params.append(json.dumps(logs, ensure_ascii=False) if logs is not None else None)
+        params.append(str(item_id))
+        with self._conn() as conn:
+            cursor = conn.execute(
+                f"UPDATE translation_queue SET {', '.join(set_parts)} "
+                f"WHERE id = ? AND status = 'running' AND {_json_opt('agent_task_id')} = ''",
+                params,
+            )
+            conn.commit()
+            changed = cursor.rowcount > 0
+        if changed:
+            self._changed("requeue_interrupted")
+        return changed
+
+    def requeue_interrupted_running(self, item_ids: Optional[Sequence[str]] = None) -> int:
+        """Atomically requeue interrupted non-agent 'running' items, decrementing attempts in SQL.
+
+        Used during clean shutdown as an idempotent safety net for model-worker items whose
+        tasks did not finish graceful cancellation before the shutdown deadline. Agent claims
+        (rows carrying ``options.agent_task_id``) are left untouched so the agent runner resumes
+        them automatically on the next startup.
+        """
+        with self._conn() as conn:
+            if item_ids is not None:
+                unique_ids = list(dict.fromkeys(str(i) for i in item_ids if i is not None and str(i)))
+                if not unique_ids:
+                    return 0
+                requeued = 0
+                for start in range(0, len(unique_ids), 500):
+                    chunk = unique_ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor = conn.execute(
+                        "UPDATE translation_queue "
+                        "SET status = 'pending', started_at = NULL, attempts = MAX(0, attempts - 1) "
+                        f"WHERE id IN ({placeholders}) AND status = 'running' "
+                        f"AND {_json_opt('agent_task_id')} = ''",
+                        chunk,
+                    )
+                    requeued += cursor.rowcount
+            else:
+                cursor = conn.execute(
+                    "UPDATE translation_queue "
+                    "SET status = 'pending', started_at = NULL, attempts = MAX(0, attempts - 1) "
+                    f"WHERE status = 'running' AND {_json_opt('agent_task_id')} = ''"
+                )
+                requeued = cursor.rowcount
+            conn.commit()
+        if requeued > 0:
+            self._changed("requeue_interrupted_running")
+        return requeued
+
+    def close(self) -> None:
+        """Best-effort WAL checkpoint and thread-local connection close on clean shutdown."""
+        try:
+            with self._conn() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        finally:
+            self._close_thread_connections()
 
     def update_project_priority(self, project_name: str, tier: str) -> Dict[str, int]:
         """Dynamically update priority or cancel queued translation/extraction items when a project's priority tier changes."""
