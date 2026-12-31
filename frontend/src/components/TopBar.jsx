@@ -6,7 +6,9 @@ import { usePoll } from '../hooks/usePoll';
 import ActivityIndicator from './activity/ActivityIndicator';
 import { CountBadge } from './ui';
 
-const REVIEW_EVENTS = ['queue_updated', 'agent_submission', 'task_completed', 'review_updated'];
+// What can change the number of lines to review. Not queue_updated: it comes twice a second while the queue works, and a
+// finished translation sends its own review_updated.
+const REVIEW_EVENTS = ['agent_submission', 'task_completed', 'review_updated', 'sync_completed'];
 
 const linkClass = ({ isActive }) => [
     'relative inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Save, Settings } from 'lucide-react';
 import ModelCombobox from './ModelCombobox';
 import QualityTools from './project/QualityTools';
@@ -92,10 +92,27 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
 
     const set = (key, value) => setSettings(prev => ({ ...prev, [key]: value }));
     // Universes first; any other title can still be the shared one (a main series its movies link to).
-    const universeOptions = {
-        universes: allProjects.filter(p => p.type === 'parent'),
-        titles: allProjects.filter(p => p.type !== 'parent'),
-    };
+    const universeOptions = useMemo(() => {
+        const universes = [];
+        const titles = [];
+        for (const p of allProjects) (p.type === 'parent' ? universes : titles).push(p);
+        return { universes, titles };
+    }, [allProjects]);
+    // Kept as elements: a library has hundreds of titles, and typing in another field must not go through them.
+    const universeOptionNodes = useMemo(() => (
+        <>
+            {universeOptions.universes.length > 0 && (
+                <optgroup label="Universes">
+                    {universeOptions.universes.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                </optgroup>
+            )}
+            {universeOptions.titles.length > 0 && (
+                <optgroup label="Another title (its glossary becomes the shared one)">
+                    {universeOptions.titles.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                </optgroup>
+            )}
+        </>
+    ), [universeOptions]);
 
     // Both write the same project file, so one after the other; the dialog closes only when both are saved.
     const handleSave = async () => {
@@ -215,16 +232,7 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
                     <Field label="Part of" htmlFor="ps-parent" hint="This title’s own terms always win over the universe’s.">
                         <select id="ps-parent" className={INPUT} value={parentProject} onChange={(e) => setParentProject(e.target.value)}>
                             <option value="">No universe: this title stands alone</option>
-                            {universeOptions.universes.length > 0 && (
-                                <optgroup label="Universes">
-                                    {universeOptions.universes.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
-                                </optgroup>
-                            )}
-                            {universeOptions.titles.length > 0 && (
-                                <optgroup label="Another title (its glossary becomes the shared one)">
-                                    {universeOptions.titles.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
-                                </optgroup>
-                            )}
+                            {universeOptionNodes}
                         </select>
                     </Field>
                     {parentProject && (

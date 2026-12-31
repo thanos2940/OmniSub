@@ -260,7 +260,9 @@ async def runner_status(since: int = Query(0), quota: bool = Query(False), reque
     """The direct runner: status, lanes, pauses, Antigravity quota and the log after ``since``."""
     from services.agent_runner import get_runner
     body = await asyncio.to_thread(get_runner().info, since, quota)
-    return conditional_json_response(request, body, exclude_keys=("throughput", "eta_minutes"))
+    # `log` depends on `since`: once the client has read the new lines it is empty again, though nothing changed.
+    # `log_seq` stays in the hash, so a new line still answers 200.
+    return conditional_json_response(request, body, exclude_keys=("throughput", "eta_minutes", "log"))
 
 
 @router.post("/runner/start")

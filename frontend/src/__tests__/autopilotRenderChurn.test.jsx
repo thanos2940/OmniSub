@@ -223,7 +223,13 @@ describe('ActivityPage and Autopilot render-churn isolation', () => {
         expect(screen.getByText('Severance S01E01')).toBeInTheDocument();
         expect(api.getAgentRunner).toHaveBeenCalledTimes(1);
 
-        // Reset counters after initial mount/load, then advance 10s (3 runner polls at 3s, 6s, 9s).
+        // With the log closed the runner is not polled at all.
+        await tick(10000);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(1);
+
+        // Open the log, reset counters, then advance 10s (3 runner polls at 3s, 6s, 9s).
+        fireEvent.click(screen.getByRole('button', { name: /show log/i }));
+        await tick(0);
         resetProfilerCounts();
         const runnerCallsBefore = api.getAgentRunner.mock.calls.length;
 
