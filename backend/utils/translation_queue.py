@@ -1191,6 +1191,18 @@ class TranslationQueue:
             conn.commit()
         if status is not None:
             self._changed("update_status")
+        if status == "completed" and review_count is not _UNSET:
+            self._review_changed(item_id, review_count)
+
+    @staticmethod
+    def _review_changed(item_id: str, review_count: Any) -> None:
+        """Tell the UI a finished translation changed the lines to review, also when none are left (best effort)."""
+        try:
+            from utils.event_broadcaster import broadcast_event
+            broadcast_event("review_updated", {"reason": "translation_completed", "queue_id": item_id,
+                                               "review_count": review_count})
+        except Exception:
+            pass
 
     def _changed(self, reason: str) -> None:
         """Tell the UI the queue changed (coalesced; best effort)."""

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { memo, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, AlertTriangle, Clock, Gauge, Loader2, Pause, Play, RefreshCw, ScrollText, Settings } from 'lucide-react';
 import { api } from '../../api';
@@ -6,6 +6,7 @@ import { Button, Card, Notice, OverflowMenu, ProgressBar, Stat, StatusChip } fro
 import useRunnerStatus, { describeRunner, ENGINE_LABEL } from '../activity/useRunnerStatus';
 import { fmtMinutes, fmtRate, fmtTime } from '../activity/runnerFormat';
 import { workLabel } from '../../utils/formatters';
+import VirtualizedLogList from '../common/VirtualizedLogList';
 
 const LOG_STYLE = {
     ok: 'text-emerald-400',
@@ -24,7 +25,7 @@ const SECOND_ROLE = {
 // State, controls and log of whatever translates: the agent CLI runner (lanes, quota pauses, speed) and/or the
 // Gemini worker, the first engine on top and the second below it while it may take episodes
 // (services/engine_policy.py). Their settings live in Settings > Translation.
-export default function AgentRunnerPanel(props) {
+const AgentRunnerPanel = memo(function AgentRunnerPanel(props) {
     const [showLog, setShowLog] = useState(false);
     const runner = useRunnerStatus({ intervalMs: 3000, withLog: true, showLog });
     const toggleLog = useCallback(() => setShowLog(v => !v), []);
@@ -38,6 +39,48 @@ export default function AgentRunnerPanel(props) {
                 ? <GeminiSection key="model" {...props} runner={runner} role={e === engine ? null : SECOND_ROLE[second]} />
                 : <RunnerSection key="agent" {...props} runner={runner} showLog={showLog} onToggleLog={toggleLog} role={e === engine ? null : SECOND_ROLE[second]} />))}
         </div>
+    );
+});
+
+export default AgentRunnerPanel;
+
+// The last error, until something went right after it (a submit, a start): a runner that recovered
+// does not keep a red banner from hours ago.
+function findLastError(log) {
+    for (let i = log.length - 1; i >= 0; i -= 1) {
+        if (log[i].level === 'error') return log[i];
+        if (log[i].level === 'ok') return null;
+    }
+    return null;
+}
+
+const renderLogEntry = (e) => <><span className="text-gray-400">{e.t}</span> {e.text}</>;
+
+const NEAR_END_PX = 80;
+const isNearEnd = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX;
+
+// The runner's log (up to 400 lines). It follows new lines while scrolled to the end.
+function RunnerLog({ log }) {
+    const box = useRef(null);
+    const following = useRef(false);
+    const items = useMemo(() => log.map(e => ({ ...e, className: LOG_STYLE[e.level] || LOG_STYLE.info })), [log]);
+
+    useEffect(() => {
+        const el = box.current;
+        if (el && (following.current || isNearEnd(el))) el.scrollTop = el.scrollHeight;
+    }, [items]);
+
+    return (
+        <VirtualizedLogList
+            ref={box}
+            role="log"
+            items={items}
+            renderItem={renderLogEntry}
+            onScroll={(e) => { following.current = isNearEnd(e.currentTarget); }}
+            fallbackHeight={240}
+            rowClassName="pb-0.5 !whitespace-normal"
+            className="max-h-60 select-text overflow-y-auto rounded-lg bg-gray-950 p-3 font-mono text-xs leading-relaxed"
+        />
     );
 }
 
@@ -72,7 +115,7 @@ function GeminiSection({ runner, queuePaused, onTogglePause, role }) {
             actions={(
                 <>
                     <StatusChip tone={state.tone}>{state.label}</StatusChip>
-                    <Button size="sm" icon={paused ? Play : Pause} onClick={onTogglePause}>{paused ? 'Resume translations' : 'Pause translations'}</Button>
+                    <Button size="sm" icon={paused ? Play : Pause} onClick={() => onTogglePause(paused)}>{paused ? 'Resume translations' : 'Pause translations'}</Button>
                     {settingsLink}
                 </>
             )}
@@ -93,12 +136,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
     const [internalShowLog, setInternalShowLog] = useState(false);
     const showLog = controlledShowLog ?? internalShowLog;
     const toggleLog = onToggleLog ?? (() => setInternalShowLog(v => !v));
-    const logBox = useRef(null);
-
-    useEffect(() => {
-        const box = logBox.current;
-        if (box && box.scrollHeight - box.scrollTop - box.clientHeight < 80) box.scrollTop = box.scrollHeight;
-    }, [log, showLog]);
+    const lastError = useMemo(() => findLastError(log), [log]);
 
     const act = async (fn, okMsg) => {
         setBusy(true);
@@ -139,10 +177,6 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
     // Nothing waiting and nothing in hand: there is no time left to tell ("< 1 min" read as work about to finish).
     const eta = (info.pending || 0) > 0 || (info.lanes || []).some(l => l.task) ? fmtMinutes(info.eta_minutes) : null;
     const engineMissing = info.engines && !info.engines[config.engine];
-    // The last error, until something went right after it (a submit, a start): a runner that recovered
-    // does not keep a red banner from hours ago.
-    const lastEntry = [...log].reverse().find(e => e.level === 'error' || e.level === 'ok');
-    const lastError = lastEntry?.level === 'error' ? lastEntry : null;
     const startRunner = () => act(() => api.startAgentRunner({ ...config, watch: true }), 'Runner started.');
 
     // No question first: stopping loses nothing, so the message says how to carry on.
@@ -268,15 +302,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
                 {showLog && (
                     log.length === 0
                         ? <p className="text-sm text-gray-500 dark:text-gray-400">The runner has not written anything yet.</p>
-                        : (
-                            <div ref={logBox} className="max-h-60 select-text space-y-0.5 overflow-y-auto rounded-lg bg-gray-950 p-3 font-mono text-xs leading-relaxed" role="log">
-                                {log.map(e => (
-                                    <div key={e.seq} className={`break-words ${LOG_STYLE[e.level] || LOG_STYLE.info}`}>
-                                        <span className="text-gray-400">{e.t}</span> {e.text}
-                                    </div>
-                                ))}
-                            </div>
-                        )
+                        : <RunnerLog log={log} />
                 )}
             </div>
         </Card>

@@ -172,6 +172,33 @@ def test_status_etag_and_304(api):
     assert changed.json()["counts"]["waiting"] == 1
 
 
+@pytest.mark.parametrize("loop", ["pipeline", "health", "reconcile"])
+def test_status_etag_ignores_internal_loop_ticks(api, loop):
+    etag = api.client.get("/api/autopilot/status").headers["etag"]
+    ran = iso_utc(NOW + timedelta(seconds=15))
+    api.svc._loops[loop]["last_run"] = ran
+
+    tick = api.client.get("/api/autopilot/status", headers={"If-None-Match": etag})
+    assert tick.status_code == 304
+    assert tick.headers["etag"] == etag
+
+    full = api.client.get("/api/autopilot/status")
+    assert full.status_code == 200
+    assert full.json()["loops"][loop]["last_run"] == ran
+    assert all("last_run" in state for state in full.json()["loops"].values())
+
+
+@pytest.mark.parametrize("loop, field", [("poll", "last_run")] + [
+    (loop, field) for loop in ("poll", "pipeline", "health", "reconcile") for field in ("last_ok", "last_error")])
+def test_status_etag_changes_with_the_last_check_and_loop_results(api, loop, field):
+    etag = api.client.get("/api/autopilot/status").headers["etag"]
+    api.svc._loops[loop][field] = "2026-12-30T12:00:00Z" if field == "last_run" else "changed"
+
+    changed = api.client.get("/api/autopilot/status", headers={"If-None-Match": etag})
+    assert changed.status_code == 200
+    assert changed.headers["etag"] != etag
+
+
 def test_items_etag_and_304(api):
     item = api.make(state="done", title="Severance")
     first = api.client.get("/api/autopilot/items?limit=25&offset=0")

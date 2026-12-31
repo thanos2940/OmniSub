@@ -18,7 +18,7 @@ from utils.language_codes import LANG_VARIANTS
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov", ".webm"}
 SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub"}
 
-_LANG_SEGMENTS = {v for variants in LANG_VARIANTS.values() for v in variants} | {"gr", "und", "pt-br", "zh-hans", "zh-hant"}
+_LANG_SEGMENTS = {v for variants in LANG_VARIANTS.values() for v in variants} | {"gr", "und"}
 _FLAG_SEGMENTS = {"forced", "sdh", "hi", "cc", "default", "full", "signs", "songs", "commentary", "dialogue"}
 _TAG_RE = re.compile(r"(?i)(?<![a-z0-9])s(\d{1,3})[ ._-]?e(\d{1,4})(?!\d)")
 _ALT_TAG_RE = re.compile(r"(?i)(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?!\d)")
