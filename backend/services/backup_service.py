@@ -317,6 +317,52 @@ def _format_size(size_bytes: int) -> str:
     return f"{val:.1f} TB"
 
 
+def _estimate_projects(projects_dir: Path) -> Tuple[int, int, int, int]:
+    """Walk projects/ once for estimation, returning (project_count, episode_count, compact_bytes, full_bytes).
+
+    Skips directory/file sorting and Path tuple list allocation while preserving the exact
+    counting, pruning (``agent_workspace``, ``*.bak``), and source-subtitle
+    (``original.*``, ``original_backup.*``) rules used by ``_scan_projects``.
+    """
+    project_count = 0
+    episode_count = 0
+    compact_bytes = 0
+    full_bytes = 0
+
+    projects_root = os.fspath(projects_dir)
+    prefix = projects_root if projects_root.endswith(os.sep) else projects_root + os.sep
+    prefix_len = len(prefix)
+    os_stat = os.stat
+    os_path_join = os.path.join
+
+    for root, dirs, files in os.walk(projects_dir):
+        if root == projects_root:
+            project_count = len(dirs)
+            in_episode = False
+        else:
+            parts = root[prefix_len:].split(os.sep)
+            n_parts = len(parts)
+            if n_parts == 2 and parts[1] == "episodes":
+                episode_count += len(dirs)
+                in_episode = False
+            else:
+                in_episode = n_parts == 3 and parts[1] == "episodes"
+
+        if "agent_workspace" in dirs:
+            dirs[:] = [d for d in dirs if d != "agent_workspace"]
+
+        for f in files:
+            name = f.lower()
+            if name.endswith(".bak"):
+                continue
+            sz = os_stat(os_path_join(root, f)).st_size
+            full_bytes += sz
+            if not (in_episode and name.startswith(("original.", "original_backup."))):
+                compact_bytes += sz
+
+    return project_count, episode_count, compact_bytes, full_bytes
+
+
 def get_backup_estimate(data_dir: Optional[Path] = None, include_tm: bool = False) -> dict:
     """Estimate size and counts for a migration bundle."""
     base_dir = Path(data_dir) if data_dir else paths.DATA_DIR
@@ -328,14 +374,9 @@ def get_backup_estimate(data_dir: Optional[Path] = None, include_tm: bool = Fals
     compact_bytes = 0
     full_bytes = 0
 
-    # Count projects and episodes in a single pass
+    # Count projects and episodes in a single lightweight pass
     if projects_dir.is_dir():
-        project_count, episode_count, project_files = _scan_projects(projects_dir)
-        for fp, is_source in project_files:
-            sz = fp.stat().st_size
-            full_bytes += sz
-            if not is_source:
-                compact_bytes += sz
+        project_count, episode_count, compact_bytes, full_bytes = _estimate_projects(projects_dir)
 
     # Databases
     databases = _find_databases(base_dir)
@@ -361,13 +402,20 @@ def get_backup_estimate(data_dir: Optional[Path] = None, include_tm: bool = Fals
     # Translation memory
     has_tm = False
     if tm_dir.is_dir():
-        for root, _, files in os.walk(tm_dir):
-            for f in files:
-                has_tm = True
-                if include_tm:
-                    sz = (Path(root) / f).stat().st_size
+        if include_tm:
+            os_stat = os.stat
+            os_path_join = os.path.join
+            for root, _, files in os.walk(tm_dir):
+                for f in files:
+                    has_tm = True
+                    sz = os_stat(os_path_join(root, f)).st_size
                     compact_bytes += sz
                     full_bytes += sz
+        else:
+            for _, _, files in os.walk(tm_dir):
+                if files:
+                    has_tm = True
+                    break
 
     return {
         "project_count": project_count,
@@ -845,12 +893,12 @@ def _is_safe_imported_dir_path(
             if not rt_ok:
                 return False, rt_reason
         else:
+            # Checked even when nothing exists there yet: the folder may be created after the import.
             p = Path(value.rstrip("/\\"))
             try:
-                if p.exists() or p.parent.exists():
-                    if not is_path_within_roots(p.resolve(), allowed_roots):
-                        return False, "resolves outside allowed roots"
-            except OSError as e:
+                if not is_path_within_roots(p.resolve(), allowed_roots):
+                    return False, "resolves outside allowed roots"
+            except (OSError, RuntimeError, ValueError) as e:
                 return False, f"os error: {e}"
     elif require_contained:
         if not is_cross_platform_path_within_raw_roots(value, allowed_raw_roots):
@@ -1007,12 +1055,12 @@ def _is_safe_imported_file_path(
             if os.path.isdir(value):
                 return False, "points to a local directory"
             if allowed_roots is not None:
-                p = Path(value)
-                if p.exists() or p.parent.exists():
-                    if not is_path_within_roots(p.resolve(), allowed_roots):
-                        return False, "resolves outside allowed roots"
-        except OSError:
-            pass
+                # Checked even when nothing exists there yet: the folder may be created after the import.
+                if not is_path_within_roots(Path(value).resolve(), allowed_roots):
+                    return False, "resolves outside allowed roots"
+        except (OSError, RuntimeError, ValueError) as e:
+            if allowed_roots is not None:
+                return False, f"os error: {e}"
 
     return True, ""
 

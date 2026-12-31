@@ -10,7 +10,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from utils.translation_queue import (
     AGENT_PRIORITY_ORDER,
@@ -54,7 +54,12 @@ class ClaimsMixin:
             self.started += 1
         return task
 
-    def _pending_items(self, limit: int = 200) -> List[Dict]:
+    def _pending_items(
+        self,
+        limit: int = 200,
+        exclude_projects: Optional[Sequence[str]] = None,
+        exclude_ids: Optional[Sequence[str]] = None,
+    ) -> List[Dict]:
         """Pending translation items in claim order (``list_pending_tasks``' order), without its per-episode
         metadata reads: id, project and episode are all a claim needs. An item whose retry time has not come
         (a media share that was offline, a delayed request) waits for it, as it does for the worker.
@@ -66,6 +71,21 @@ class ClaimsMixin:
         now = datetime.now(timezone.utc).isoformat()
         engine = _json_opt("engine")
         mine = f"{engine} != 'model'" if engine_policy.takes_queue("agent") else f"{engine} = 'agent'"
+        clauses = ["(next_retry_at IS NULL OR next_retry_at <= ?)", mine]
+        params: List[Any] = [now]
+
+        excl_projs = [p for p in dict.fromkeys(exclude_projects or ()) if p]
+        if excl_projs:
+            ph = ",".join("?" for _ in excl_projs)
+            clauses.append(f"project_name NOT IN ({ph})")
+            params.extend(excl_projs)
+
+        excl_ids = [i for i in dict.fromkeys(exclude_ids or ()) if i][:500]
+        if excl_ids:
+            ph = ",".join("?" for _ in excl_ids)
+            clauses.append(f"id NOT IN ({ph})")
+            params.extend(excl_ids)
+
         with TranslationQueue()._conn() as conn:
             rows = query_priority_buckets(
                 conn,
@@ -74,8 +94,8 @@ class ClaimsMixin:
                 statuses=("pending", "queued"),
                 priority_order=AGENT_PRIORITY_ORDER,
                 priority_rank=_agent_priority_rank,
-                extra_where=f"(next_retry_at IS NULL OR next_retry_at <= ?) AND {mine}",
-                extra_params=(now,),
+                extra_where=" AND ".join(clauses),
+                extra_params=tuple(params),
                 limit=limit,
             )
         return [{k: r[k] for k in ("id", "project_name", "episode_name")} for r in rows]
@@ -124,16 +144,27 @@ class ClaimsMixin:
                     return None
                 with self.lock:
                     busy = dict(self.held)
+                    exhausted_ids = [qid for qid, n in self.failures.items() if n >= MAX_FAILURES]
+
+                project_counts: Dict[str, int] = {}
+                for p in busy.values():
+                    project_counts[p] = project_counts.get(p, 0) + 1
+                full_projects = sorted(p for p, cnt in project_counts.items() if cnt >= per_show)
 
                 def show_full(project: str) -> bool:
-                    return sum(1 for p in busy.values() if p == project) >= per_show
+                    return project_counts.get(project, 0) >= per_show
 
                 for t in self._runner_tasks():
                     if t["task_id"] not in busy and not show_full(t["project_name"]):
                         return self._hold(t)
                 self._housekeeping()
+                pending_kwargs: Dict[str, Any] = {}
+                if full_projects:
+                    pending_kwargs["exclude_projects"] = full_projects
+                if exhausted_ids:
+                    pending_kwargs["exclude_ids"] = exhausted_ids
                 item = None
-                for row in self._pending_items():
+                for row in self._pending_items(**pending_kwargs):
                     if self.failures.get(row["id"], 0) >= MAX_FAILURES or show_full(row["project_name"]):
                         continue
                     item = self.service.claim_item(row["id"])

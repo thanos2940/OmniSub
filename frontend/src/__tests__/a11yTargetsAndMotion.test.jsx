@@ -4,7 +4,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Loader2 } from 'lucide-react';
 
 const jobsState = { current: null };
-vi.mock('../context/JobContext', () => ({ useJobs: () => jobsState.current }));
+vi.mock('../context/JobContext', () => ({
+    useJobs: () => jobsState.current,
+    useJobActions: () => ({
+        cancelJob: (...args) => jobsState.current?.cancelJob?.(...args),
+        removeJob: (...args) => jobsState.current?.removeJob?.(...args),
+        refresh: (...args) => jobsState.current?.refresh?.(...args),
+    }),
+    useJobSelector: (selector) => selector({
+        snapshot: jobsState.current?.snapshot ?? null,
+        activeJobs: jobsState.current?.activeJobs ?? {},
+    }),
+}));
 vi.mock('../api', () => ({
     api: {
         getSetupStatus: vi.fn(() => Promise.resolve({ data: { setup_completed: false } })),

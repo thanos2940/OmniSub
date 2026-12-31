@@ -31,6 +31,7 @@ from typing import Dict, List, Optional, Any, Set, Tuple
 
 from utils import storage
 from utils.language_codes import to_code, matches_language, variants_for, NEUTRAL_SUBTITLE_TAGS
+from utils.language_profiles import get_profile
 from utils.translation_queue import TranslationQueue, KIND_TRANSLATION, PRIORITY_SYNC
 from utils.event_broadcaster import broadcast_event
 from utils.source_clean import import_and_clean_srt
@@ -202,6 +203,11 @@ class _SubtitleBucket:
                 self.by_tag.setdefault(t, []).append(entry)
         else:
             self.untagged.append(entry)
+
+
+def _target_file_tags(target_code: str) -> Set[str]:
+    """File tags of a project's target language: a regional code also accepts the base tags exports write."""
+    return variants_for(target_code) | variants_for(target_code.split("-")[0])
 
 
 class _SubtitleIndex:
@@ -545,7 +551,7 @@ class DiskSyncService:
         source_code: str = "en",
     ) -> _SubtitleIndex:
         """Index subtitle files once per project sync for near-linear per-episode matching."""
-        target_variants = variants_for(target_code)
+        target_variants = _target_file_tags(target_code)
         source_variants = variants_for(source_code)
         known_tags = target_variants | source_variants | _EXTRA_STRIP_TAGS
 
@@ -636,7 +642,7 @@ class DiskSyncService:
         dir_reachable_cache: Optional[Dict[str, bool]] = None,
     ) -> Optional[Path]:
         """Find a target language subtitle file matching this episode."""
-        target_variants = variants_for(target_code)
+        target_variants = _target_file_tags(target_code)
 
         # Normalize episode name tag (e.g. S01E02)
         ep_tag = self._extract_episode_tag(ep_name)
@@ -800,7 +806,7 @@ class DiskSyncService:
     ) -> Optional[Path]:
         """Find a source language subtitle file matching this episode."""
         source_variants = variants_for(source_code)
-        target_variants = variants_for(target_code)
+        target_variants = _target_file_tags(target_code)
 
         ep_tag = self._extract_episode_tag(ep_name)
         ep_tag_lower = ep_tag.lower() if ep_tag else None
@@ -1072,6 +1078,9 @@ class DiskSyncService:
 
         target_lang = proj_meta.get("target_language", "Greek")
         target_code = to_code(target_lang) or "el"
+        # Stored rows are keyed by the base code; files on disk may also carry the region ("pt-BR").
+        target_profile = get_profile(target_lang)
+        file_code = target_profile.code if target_profile and target_profile.is_variant else target_code
         source_code = "en"
         gc = global_config if global_config is not None else storage.load_global_config()
         if resolver is None:
@@ -1202,7 +1211,7 @@ class DiskSyncService:
 
         # Pre-index all subtitle files once for O(F + M) per-episode matching
         subtitle_index = self._build_subtitle_index(
-            all_disk_files, target_code=target_code, source_code=source_code
+            all_disk_files, target_code=file_code, source_code=source_code
         )
 
         translations_found = 0
@@ -1211,6 +1220,7 @@ class DiskSyncService:
         queue_requeued = 0
         cues_imported_total = 0
         new_episodes_added = 0
+        project_mutated = renamed_count > 0
         cue_imports_mismatched: List[Dict[str, Any]] = []
 
         q = TranslationQueue()
@@ -1341,13 +1351,13 @@ class DiskSyncService:
             # Discover Subtitles on Disk
             source_sub = self._find_matching_source_sub(
                 ep_name, ep_meta, all_disk_files,
-                target_code=target_code, source_code=source_code,
+                target_code=file_code, source_code=source_code,
                 size_cache=file_size_cache, scandir_entries=scandir_entries,
                 subtitle_index=subtitle_index, extra_files=ep_extra_subs,
                 dir_files=dir_files, dir_reachable_cache=dir_reachable_cache,
             )
             target_sub = self._find_matching_target_sub(
-                ep_name, ep_meta, all_disk_files, target_code,
+                ep_name, ep_meta, all_disk_files, file_code,
                 size_cache=file_size_cache, scandir_entries=scandir_entries,
                 subtitle_index=subtitle_index, extra_files=ep_extra_subs,
                 dir_files=dir_files, dir_reachable_cache=dir_reachable_cache,
@@ -1407,6 +1417,7 @@ class DiskSyncService:
                             line_count = len(existing_cues)
                             cues_imported_total += len(existing_cues)
                             meta_changed = True
+                            project_mutated = True
                         except Exception as e:
                             logger.warning(f"Failed to import source sub {source_sub}: {e}")
             else:
@@ -1451,11 +1462,14 @@ class DiskSyncService:
                             update_stats=False,
                         )
                         cues_imported_total += c_count
+                        if c_count > 0:
+                            project_mutated = True
                         if cue_report:
                             cue_imports_mismatched.append(cue_report)
 
                 if meta_changed:
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
+                    project_mutated = True
 
                 # Complete queue items the file satisfies (explicit agent/user requests
                 # such as gap-filling are left alone — a file existing isn't their goal).
@@ -1483,12 +1497,14 @@ class DiskSyncService:
 
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
                     translations_removed += 1
+                    project_mutated = True
 
                     # Re-queue in translation queue if requested
                     if re_queue_removed:
                         episodes_to_requeue.append(ep_name)
                 elif meta_changed:
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
+                    project_mutated = True
 
         if episodes_to_complete:
             queue_completed += agent_task_service.mark_tasks_completed(project_name, episodes_to_complete)
@@ -1564,7 +1580,7 @@ class DiskSyncService:
                 video = next((f for f in files if f.suffix.lower() in VIDEO_EXTS), None)
                 source = self._find_matching_source_sub(
                     tag, {"arr_media_path": str(video) if video else None}, files,
-                    target_code=target_code, source_code=source_code,
+                    target_code=file_code, source_code=source_code,
                     size_cache=file_size_cache, scandir_entries=scandir_entries,
                 )
                 if video is None and source is None:
@@ -1583,13 +1599,21 @@ class DiskSyncService:
                 storage.save_episode_metadata(project_name, tag, new_meta, update_stats=False)
                 existing_ep_set.add(tag)
                 new_episodes_added += 1
+                project_mutated = True
 
-        # Re-index project and refresh stats
-        try:
-            from utils.storage_modules.stats_and_index import update_project_stats_on_change
-            update_project_stats_on_change(project_name)
-        except Exception:
-            pass
+        # Re-index project and refresh stats only when mutations occurred or stored counts are missing/invalid
+        stored_total = proj_meta.get("arr_total_episodes")
+        stored_translated = proj_meta.get("arr_translated_episodes")
+        stats_missing_or_invalid = (
+            not (isinstance(stored_total, int) and not isinstance(stored_total, bool))
+            or not (isinstance(stored_translated, int) and not isinstance(stored_translated, bool))
+        )
+        if project_mutated or stats_missing_or_invalid:
+            try:
+                from utils.storage_modules.stats_and_index import update_project_stats_on_change
+                update_project_stats_on_change(project_name)
+            except Exception:
+                pass
 
         result = {
             "success": True,

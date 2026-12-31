@@ -56,15 +56,21 @@ _TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
 _CLOSED_OVERRIDE_RE = re.compile(r"\{+\\[^}{]*\}")
 
 # Single ASS override command inside an unclosed ``{\...`` tail:
-#   * parenthesized tags: \pos(100,200), \fad(200,200), \t(0,500,\fscx120), or truncated at EOL
+#   * parenthesized tags (including one level of nested parens, e.g. \t(0,500,\clip(0,0,100,100))),
+#     or truncated parenthesized tags at EOL (e.g. \t(0,500,\clip(0,0)
 #   * hex colour/alpha tags: \c&H00FF00&, \1a&H80&, or truncated hex
+#   * \fn font tags: multi-word font names when bounded by another override command (excluding
+#     ASS text escapes \N/\n/\h), closing brace, or nested override block; or single-token
+#     font names before whitespace or EOL (so trailing ``{\fnArial Hello world`` keeps dialogue)
 #   * numeric tags: \i1, \i0, \an8, \fs40, \fscx80, \frz-10.5 (stops before following letters!)
-#   * bare word tags (\r, \fnArial, or truncated \an) before \, whitespace, or EOL
+#   * bare word tags (\r, \fn, or truncated \an) before \, whitespace, or EOL
 _ASS_SINGLE_CMD = (
     r"\\(?:"
-    r"[a-zA-Z]+\([^)]*\)"
-    r"|[a-zA-Z]+\([0-9,.\-+a-zA-Z\\&]*$"
+    r"[a-zA-Z]+\([^()]*(?:\([^()]*\)[^()]*)*\)"
+    r"|[a-zA-Z]+\([0-9,.\-+a-zA-Z\\&()]*$"
     r"|[1-4]?(?:c|a|alpha)&H[0-9A-Fa-f]*&?"
+    r"|fn[^\\{}\r\n]+(?=\\(?![Nnh])|\}|\{+\\)"
+    r"|fn[^\s\\{}]+(?=\s|$)"
     r"|[a-zA-Z]+-?\d+(?:\.\d+)?"
     r"|[a-zA-Z]+(?=[\\{\s]|$)"
     r"|(?=$)"
@@ -127,6 +133,7 @@ _POSITIONED_RE = re.compile(r"\\(?:pos|move|clip)\b")
 
 # Typesetting filler such as "bbbbbbbb" (a placeholder glyph repeated, e.g. redaction bars).
 _FILLER_RE = re.compile(r"(\w)\1{3,}")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def is_untranslatable_text(text: str, kind: Optional[str] = None) -> bool:
@@ -134,7 +141,7 @@ def is_untranslatable_text(text: str, kind: Optional[str] = None) -> bool:
     punctuation-only cues without letters, or single-letter ASCII sign animations
     (``kind == "sign"``). Such events keep their authored text on export, whatever
     translation may be stored for them."""
-    text = (text or "").strip()
+    text = _HTML_TAG_RE.sub(" ", text or "").strip()
     if _FILLER_RE.fullmatch(text):
         return True
     letters = [ch for ch in text if ch.isalpha()]
@@ -156,6 +163,19 @@ def _ms_to_srt_timecode(start_ms: int, end_ms: int) -> str:
         return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
     return f"{fmt(start_ms)} --> {fmt(end_ms)}"
+
+
+# Inline ``\fn`` override tag value inside a sanitized ``{...}`` block.
+# Stops before ``\``, ``}``, or ``)`` so ``\fn`` inside ``\t(0,500,\fnImpact)``
+# preserves the closing parenthesis of the transform.
+_INLINE_FONT_RE = re.compile(r"\\fn[^}\\)]+")
+
+
+def _remap_inline_font_tags(prefix: str, chosen_font: Optional[str]) -> str:
+    """Remap inline ``\\fn...`` overrides in ``prefix`` to ``chosen_font``."""
+    if not chosen_font or not prefix or "\\fn" not in prefix:
+        return prefix
+    return _INLINE_FONT_RE.sub(lambda _m: f"\\fn{chosen_font}", prefix)
 
 
 def _sanitize_tag_blocks(tags: str) -> str:
@@ -1041,8 +1061,7 @@ def reconstruct_ass(
                     if text and not is_untranslatable_text(visible):
                         prefix = _reconcile_prefix_tags(raw_prefix, raw_inline_tags)
                         suffix = _sanitize_tag_blocks(raw_suffix)
-                        if chosen_font and "\\fn" in prefix:
-                            prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
+                        prefix = _remap_inline_font_tags(prefix, chosen_font)
                         ass_body = _plain_to_ass_text(text)
                         target.text = prefix + ass_body + suffix
                         if kind == "sign" and text.strip() != visible.strip() and text.strip() != (entry.get("original") or "").strip():
@@ -1137,8 +1156,7 @@ def reconstruct_ass(
                             meta.get("inline_tags_dropped"),
                         )
                         suffix = _sanitize_tag_blocks(meta.get("suffix_tags", ""))
-                        if chosen_font and "\\fn" in prefix:
-                            prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
+                        prefix = _remap_inline_font_tags(prefix, chosen_font)
                         ass_body = _plain_to_ass_text(text)
                         target.text = (
                             prefix
@@ -1191,8 +1209,7 @@ def reconstruct_ass(
                 meta.get("inline_tags_dropped"),
             )
             suffix = _sanitize_tag_blocks(meta.get("suffix_tags", ""))
-            if chosen_font and "\\fn" in prefix:
-                prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
+            prefix = _remap_inline_font_tags(prefix, chosen_font)
             body = (
                 prefix
                 + _plain_to_ass_text(text)

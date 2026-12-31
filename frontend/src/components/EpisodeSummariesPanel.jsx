@@ -1,4 +1,4 @@
-import { memo, useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { memo, useState, useEffect, useId, useRef, useCallback, useMemo } from 'react';
 import { Film, Sparkles, Edit2, Trash2, Check, RefreshCw, Loader2 } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
@@ -6,6 +6,82 @@ import { useDialogs } from '../context/DialogContext';
 import { useJobActions, useJobStore } from '../context/JobContext';
 import { Button, Card, EmptyState, INPUT } from './ui';
 import { errorText } from '../hooks/useTranslate';
+import { useVirtualList } from '../hooks/useVirtualList';
+
+const EpisodeSummaryCard = memo(function EpisodeSummaryCard({
+    epName,
+    summary,
+    isEditing,
+    isGenerating,
+    activeDraftRef,
+    registerRow,
+    onEdit,
+    onCancelEdit,
+    onSave,
+    onGenerate,
+    onDelete,
+}) {
+    const [draft, setDraft] = useState(() => (
+        isEditing && activeDraftRef?.current?.epName === epName
+            ? activeDraftRef.current.content
+            : (summary || '')
+    ));
+    const textareaId = useId();
+
+    const rowRef = useCallback((el) => {
+        registerRow?.(epName, el);
+    }, [registerRow, epName]);
+
+    useEffect(() => {
+        if (isEditing) {
+            const nextDraft = activeDraftRef?.current?.epName === epName
+                ? activeDraftRef.current.content
+                : (summary || '');
+            setDraft(nextDraft);
+        }
+    }, [isEditing, epName, summary, activeDraftRef]);
+
+    const handleChange = useCallback((e) => {
+        const nextValue = e.target.value;
+        setDraft(nextValue);
+        if (activeDraftRef) {
+            activeDraftRef.current = { epName, content: nextValue };
+        }
+    }, [activeDraftRef, epName]);
+
+    return (
+        <div ref={rowRef} className="p-4">
+            <div className="mb-1 flex items-start justify-between gap-2">
+                <span className="rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold uppercase text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">{epName}</span>
+                <div className="flex items-center gap-1">
+                    {!isEditing && (
+                        <Button size="sm" variant="ghost" icon={Edit2} onClick={() => onEdit(epName, summary)} aria-label={`Edit summary of ${epName}`} title="Edit" />
+                    )}
+                    <Button size="sm" variant="ghost" icon={Sparkles} loading={isGenerating} onClick={() => onGenerate(epName)} aria-label={`Rewrite summary of ${epName}`} title="Write it again" />
+                    <Button size="sm" variant="ghost" icon={Trash2} onClick={() => onDelete(epName)} aria-label={`Delete summary of ${epName}`} title="Delete" />
+                </div>
+            </div>
+            {isEditing ? (
+                <div className="mt-2 space-y-2">
+                    <label htmlFor={textareaId} className="sr-only">{`Summary for ${epName}`}</label>
+                    <textarea
+                        id={textareaId}
+                        value={draft}
+                        onChange={handleChange}
+                        placeholder="Write the summary here…"
+                        className={`${INPUT} min-h-[120px] resize-y leading-relaxed`}
+                    />
+                    <div className="flex justify-end gap-2">
+                        <Button size="sm" onClick={onCancelEdit}>Cancel</Button>
+                        <Button size="sm" variant="primary" icon={Check} onClick={() => onSave(epName, draft)}>Save</Button>
+                    </div>
+                </div>
+            ) : (
+                <p className="whitespace-pre-wrap text-sm leading-relaxed text-gray-600 dark:text-gray-400">{summary}</p>
+            )}
+        </div>
+    );
+});
 
 // Episode summaries of one project. `embedded` renders the body only (the caller provides the card).
 const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false }) => {
@@ -14,7 +90,6 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
     const [generatingEp, setGeneratingEp] = useState(null);
     const [generatingJobId, setGeneratingJobId] = useState(null);
     const [editingEp, setEditingEp] = useState(null);
-    const [editContent, setEditContent] = useState('');
     const [adding, setAdding] = useState(false);
     const [newEpisode, setNewEpisode] = useState('');
     const [episodeNames, setEpisodeNames] = useState([]);
@@ -24,6 +99,7 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
     const { addJob } = useJobActions();
     const jobStore = useJobStore();
     const isMounted = useRef(true);
+    const activeDraftRef = useRef({ epName: null, content: '' });
 
     useEffect(() => {
         isMounted.current = true;
@@ -90,14 +166,15 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
         }
     };
 
-    const handleGenerate = async (episodeName) => {
+    const contextModel = projectSettings?.context_model || null;
+
+    const handleGenerate = useCallback(async (episodeName) => {
         const epToGenerate = (episodeName || '').trim();
         if (!epToGenerate) return;
 
         setGeneratingEp(epToGenerate);
         try {
-            const model = projectSettings?.context_model || null;
-            const res = await api.generateSummary(projectName, epToGenerate, model);
+            const res = await api.generateSummary(projectName, epToGenerate, contextModel);
             const jobId = res.data?.job_id;
             toast.success(`Writing the summary for ${epToGenerate}…`);
             setAdding(false);
@@ -124,22 +201,26 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
                 setGeneratingEp(null);
             }
         }
-    };
+    }, [projectName, contextModel, toast, addJob, loadSummaries]);
 
-    const handleSave = async (episodeName) => {
-        if (!editContent.trim()) return toast.error("Summary cannot be empty.");
+    const handleSave = useCallback(async (episodeName, draftContent) => {
+        const content = draftContent ?? '';
+        if (!content.trim()) return toast.error("Summary cannot be empty.");
         try {
-            await api.updateSummary(projectName, episodeName, editContent);
+            await api.updateSummary(projectName, episodeName, content);
             toast.success(`Summary for ${episodeName} saved.`);
-            setEditingEp(null);
+            if (activeDraftRef.current.epName === episodeName) {
+                activeDraftRef.current = { epName: null, content: '' };
+            }
+            setEditingEp((prev) => (prev === episodeName ? null : prev));
             loadSummaries();
         } catch (err) {
             console.error("Failed to save summary", err);
             toast.error(errorText(err, 'Could not save the summary.'));
         }
-    };
+    }, [projectName, toast, loadSummaries]);
 
-    const handleDelete = async (episodeName) => {
+    const handleDelete = useCallback(async (episodeName) => {
         if (!(await confirm({
             title: `Delete the summary of ${episodeName}?`,
             message: 'Later episodes no longer get it as context. It can be written again from the episode.',
@@ -148,19 +229,68 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
         try {
             await api.deleteSummary(projectName, episodeName);
             toast.success("Summary deleted.");
+            if (activeDraftRef.current.epName === episodeName) {
+                activeDraftRef.current = { epName: null, content: '' };
+            }
+            setEditingEp((prev) => (prev === episodeName ? null : prev));
             loadSummaries();
         } catch (err) {
             console.error("Failed to delete summary", err);
             toast.error(errorText(err, 'Could not delete the summary.'));
         }
-    };
+    }, [confirm, projectName, toast, loadSummaries]);
 
-    const openEdit = (episodeName, content) => {
+    const handleEdit = useCallback((episodeName, content) => {
+        activeDraftRef.current = { epName: episodeName, content: content || '' };
         setEditingEp(episodeName);
-        setEditContent(content || '');
-    };
+    }, []);
+
+    const handleCancelEdit = useCallback(() => {
+        activeDraftRef.current = { epName: null, content: '' };
+        setEditingEp(null);
+    }, []);
 
     const epsList = useMemo(() => Object.keys(summaries).sort(), [summaries]);
+
+    const getVirtualItemKey = useCallback((index) => epsList[index] ?? index, [epsList]);
+
+    const {
+        scrollContainerRef,
+        listContainerRef,
+        startIndex,
+        endIndex,
+        topSpacerHeight,
+        bottomSpacerHeight,
+        handleScroll,
+        registerRow,
+        resetScroll,
+    } = useVirtualList({
+        count: epsList.length,
+        getItemKey: getVirtualItemKey,
+        estimateSize: 120,
+        overscan: 6,
+        fallbackCount: 60,
+    });
+
+    const renderedEps = useMemo(
+        () => epsList.slice(startIndex, endIndex),
+        [epsList, startIndex, endIndex]
+    );
+
+    // Sync initial viewport height once the scroll container mounts after loading finishes.
+    useEffect(() => {
+        if (loading || epsList.length === 0) return;
+        const scrollEl = scrollContainerRef.current;
+        if (scrollEl && scrollEl.clientHeight > 0) {
+            handleScroll({ currentTarget: scrollEl });
+        }
+    }, [loading, epsList.length, scrollContainerRef, handleScroll]);
+
+    useEffect(() => {
+        activeDraftRef.current = { epName: null, content: '' };
+        setEditingEp(null);
+        resetScroll();
+    }, [projectName, resetScroll]);
 
     const addForm = adding && (
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); handleGenerate(newEpisode); }}>
@@ -190,33 +320,37 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
                 <EmptyState icon={Film} title="No summaries yet"
                     description="They are written automatically after each translated episode, so the next one knows what happened." />
             ) : (
-                <div className="max-h-[600px] divide-y divide-gray-100 overflow-y-auto rounded-lg border border-gray-100 dark:divide-gray-750 dark:border-gray-750">
-                    {epsList.map(epName => (
-                        <div key={epName} className="p-4">
-                            <div className="mb-1 flex items-start justify-between gap-2">
-                                <span className="rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold uppercase text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">{epName}</span>
-                                <div className="flex items-center gap-1">
-                                    {editingEp !== epName && (
-                                        <Button size="sm" variant="ghost" icon={Edit2} onClick={() => openEdit(epName, summaries[epName])} aria-label={`Edit summary of ${epName}`} title="Edit" />
-                                    )}
-                                    <Button size="sm" variant="ghost" icon={Sparkles} loading={generatingEp === epName} onClick={() => handleGenerate(epName)} aria-label={`Rewrite summary of ${epName}`} title="Write it again" />
-                                    <Button size="sm" variant="ghost" icon={Trash2} onClick={() => handleDelete(epName)} aria-label={`Delete summary of ${epName}`} title="Delete" />
-                                </div>
-                            </div>
-                            {editingEp === epName ? (
-                                <div className="mt-2 space-y-2">
-                                    <textarea value={editContent} onChange={(e) => setEditContent(e.target.value)} placeholder="Write the summary here…"
-                                        className={`${INPUT} min-h-[120px] resize-y leading-relaxed`} />
-                                    <div className="flex justify-end gap-2">
-                                        <Button size="sm" onClick={() => setEditingEp(null)}>Cancel</Button>
-                                        <Button size="sm" variant="primary" icon={Check} onClick={() => handleSave(epName)}>Save</Button>
-                                    </div>
-                                </div>
-                            ) : (
-                                <p className="whitespace-pre-wrap text-sm leading-relaxed text-gray-600 dark:text-gray-400">{summaries[epName]}</p>
-                            )}
+                <div
+                    ref={scrollContainerRef}
+                    onScroll={handleScroll}
+                    className="max-h-[600px] overflow-y-auto rounded-lg border border-gray-100 dark:border-gray-750"
+                >
+                    <div ref={listContainerRef}>
+                        {topSpacerHeight > 0 && (
+                            <div aria-hidden="true" data-virtual-spacer="top" style={{ height: topSpacerHeight }} />
+                        )}
+                        <div className="divide-y divide-gray-100 dark:divide-gray-750">
+                            {renderedEps.map(epName => (
+                                <EpisodeSummaryCard
+                                    key={epName}
+                                    epName={epName}
+                                    summary={summaries[epName]}
+                                    isEditing={editingEp === epName}
+                                    isGenerating={generatingEp === epName}
+                                    activeDraftRef={activeDraftRef}
+                                    registerRow={registerRow}
+                                    onEdit={handleEdit}
+                                    onCancelEdit={handleCancelEdit}
+                                    onSave={handleSave}
+                                    onGenerate={handleGenerate}
+                                    onDelete={handleDelete}
+                                />
+                            ))}
                         </div>
-                    ))}
+                        {bottomSpacerHeight > 0 && (
+                            <div aria-hidden="true" data-virtual-spacer="bottom" style={{ height: bottomSpacerHeight }} />
+                        )}
+                    </div>
                 </div>
             )}
         </div>

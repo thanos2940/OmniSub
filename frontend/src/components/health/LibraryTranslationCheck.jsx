@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { memo, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Link } from 'react-router-dom';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
     Search, Loader2, ChevronDown, ChevronRight, Wrench, Bot,
     AlertTriangle, CheckCircle2, ArrowRight,
@@ -61,16 +62,22 @@ const fmtTook = (from, to) => {
 const runLabel = (options) => (options?.requeue ? 'Repair & queue' : options?.repair ? 'Repair' : 'Check');
 const activityLabel = (options) => (options?.requeue ? 'Repairing & queuing' : options?.repair ? 'Repairing' : 'Checking');
 
-// One project of the result with the numbers the UI needs. `rows` only holds episodes with issues; the
-// per-project lists/counts are cross-checked against them so a missing field never hides a problem.
+// One project of the result with the numbers the UI needs. `rows` only holds episodes with issues ({ row, broken }:
+// the server's row and its broken text by group); the per-project lists/counts are cross-checked against them so a
+// missing field never hides a problem.
 const summarizeProject = (project) => {
-    const rows = project.episodes || [];
-    const derived = {
-        incomplete: rows.filter((r) => toCount(r.dialogue) + toCount(r.signs) > 0).length,
-        misplaced: rows.filter((r) => !r.imported && toCount(r.misplaced) > 0).length,
-        imported: rows.filter((r) => r.imported && toCount(r.misplaced) > 0).length,
-        broken: rows.filter((r) => brokenGroups(r.broken).total > 0).length,
-    };
+    const derived = { incomplete: 0, misplaced: 0, imported: 0, broken: 0 };
+    let fixableLines = 0;
+    let mixedLines = 0;
+    const rows = (project.episodes || []).map((row) => {
+        const broken = brokenGroups(row.broken);
+        if (toCount(row.dialogue) + toCount(row.signs) > 0) derived.incomplete += 1;
+        if (toCount(row.misplaced) > 0) derived[row.imported ? 'imported' : 'misplaced'] += 1;
+        if (broken.total > 0) derived.broken += 1;
+        fixableLines += broken.fixable;
+        mixedLines += broken.mixed;
+        return { row, broken };
+    });
     const counts = {
         incomplete: Math.max(toCount(project.incomplete), derived.incomplete),
         misplaced: Math.max(toCount(project.misplaced), derived.misplaced),
@@ -84,6 +91,9 @@ const summarizeProject = (project) => {
         rows,
         counts,
         issues,
+        fixableLines,
+        mixedLines,
+        changesText: joinParts(repairParts(project)),
         visible: issues > 0 || rows.length > 0 || !!project.error,
     };
 };
@@ -104,6 +114,35 @@ const libraryChanges = (result) => {
     });
     if (toCount(enqueued)) parts.push(`queued ${toCount(enqueued)} episode(s) for the agent`);
     return { text: joinParts(parts), enqueued: toCount(enqueued) };
+};
+
+// Everything the result view shows, worked out once per result.
+const summarizeResult = (result) => {
+    const projects = (result?.projects || []).map(summarizeProject).filter((p) => p.visible)
+        .sort((a, b) => b.issues - a.issues || String(a.name).localeCompare(String(b.name)));
+    const totals = result?.totals || {};
+    const stat = (totalKey, countKey) => Math.max(toCount(totals[totalKey]), sumOf(projects, (p) => p.counts[countKey]));
+    const n = {
+        checked: toCount(totals.episodes_checked),
+        incomplete: stat('incomplete', 'incomplete'),
+        misplaced: stat('misplaced', 'misplaced'),
+        imported: stat('misplaced_imported', 'imported'),
+        broken: stat('broken', 'broken'),
+    };
+    // Per-kind detail decides whether a plain repair has anything to do (it leaves mixed alphabets alone).
+    const fixableLines = sumOf(projects, (p) => p.fixableLines);
+    const mixedLines = sumOf(projects, (p) => p.mixedLines);
+    const canQueue = n.incomplete + n.misplaced + n.broken > 0;
+    const changes = result ? libraryChanges(result) : { text: '', enqueued: 0 };
+    return {
+        projects,
+        totals,
+        n,
+        canRepair: n.broken > 0 && (fixableLines > 0 || mixedLines === 0),
+        canQueue,
+        changes,
+        showQueueLink: canQueue || changes.enqueued > 0,
+    };
 };
 
 // The toast text when a run we watched finishes: [kind, message].
@@ -136,12 +175,20 @@ const Stat = ({ label, note, value, tone = 'neutral', title }) => (
     </div>
 );
 
-const EpisodeRow = ({ projectName, row }) => {
+// `index`, `count`, `start` and `measureRef` come from EpisodeList for a windowed row.
+const EpisodeRow = memo(({ projectName, row, broken, index, count, start, measureRef }) => {
     const untranslated = toCount(row.dialogue) + toCount(row.signs);
     const flagged = toCount(row.misplaced);
-    const broken = brokenGroups(row.broken);
+    const windowed = index !== undefined;
     return (
-        <li className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-xs">
+        <li
+            ref={measureRef}
+            data-index={index}
+            aria-posinset={windowed ? index + 1 : undefined}
+            aria-setsize={count}
+            style={windowed ? { transform: `translateY(${start}px)` } : undefined}
+            className={`flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-xs${windowed ? ' absolute left-0 top-0 w-full' : ''}${index > 0 ? ' border-t border-gray-100 dark:border-gray-800' : ''}`}
+        >
             <Link
                 to={`/project/${encodeURIComponent(projectName)}/episode/${encodeURIComponent(row.episode_name)}`}
                 className="font-mono font-semibold text-gray-800 dark:text-gray-200 hover:text-indigo-600 dark:hover:text-indigo-400"
@@ -182,18 +229,78 @@ const EpisodeRow = ({ projectName, row }) => {
             )}
         </li>
     );
+});
+
+EpisodeRow.displayName = 'EpisodeRow';
+
+const WINDOW_ABOVE = 10;       // longer lists mount only the rows in view
+const LIST_HEIGHT = 288;       // max-h-72, where the browser reports no size (tests)
+const ROW_HEIGHT = 33;         // one line of chips; wrapped rows are measured
+
+const measureRow = (element) => element?.getBoundingClientRect?.().height || ROW_HEIGHT;
+
+const observeListRect = (instance, cb) => {
+    const element = instance.scrollElement;
+    if (!element) return undefined;
+    const emit = () => {
+        const rect = element.getBoundingClientRect();
+        cb({ width: rect.width || 800, height: rect.height || LIST_HEIGHT });
+    };
+    emit();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(emit);
+    observer.observe(element);
+    return () => observer.disconnect();
 };
 
-const ProjectGroup = ({ project, isOpen, onToggle }) => {
-    const { name, rows, counts, raw } = project;
-    const changes = joinParts(repairParts(raw));
+const WindowedEpisodeList = ({ projectName, rows }) => {
+    const scrollRef = useRef(null);
+    const virtualizer = useVirtualizer({
+        count: rows.length,
+        getScrollElement: () => scrollRef.current,
+        estimateSize: () => ROW_HEIGHT,
+        overscan: 5,
+        initialRect: { width: 800, height: LIST_HEIGHT },
+        observeElementRect: observeListRect,
+        measureElement: measureRow,
+    });
+    return (
+        <div ref={scrollRef} className="max-h-72 overflow-y-auto">
+            <ul className="relative" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+                {virtualizer.getVirtualItems().map(({ index, start }) => (
+                    <EpisodeRow
+                        key={rows[index].row.episode_name}
+                        projectName={projectName}
+                        row={rows[index].row}
+                        broken={rows[index].broken}
+                        index={index}
+                        count={rows.length}
+                        start={start}
+                        measureRef={virtualizer.measureElement}
+                    />
+                ))}
+            </ul>
+        </div>
+    );
+};
+
+const EpisodeList = ({ projectName, rows }) => (rows.length > WINDOW_ABOVE
+    ? <WindowedEpisodeList projectName={projectName} rows={rows} />
+    : (
+        <ul className="max-h-72 overflow-y-auto divide-y divide-gray-100 dark:divide-gray-800">
+            {rows.map(({ row, broken }) => <EpisodeRow key={row.episode_name} projectName={projectName} row={row} broken={broken} />)}
+        </ul>
+    ));
+
+const ProjectGroup = memo(({ project, isOpen, onToggle }) => {
+    const { name, rows, counts, raw, changesText } = project;
     return (
         <div className="rounded-xl border border-gray-100 dark:border-gray-800 overflow-hidden">
             <button
                 type="button"
-                onClick={onToggle}
+                onClick={() => onToggle(name)}
                 aria-expanded={isOpen}
-                className="w-full flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2.5 text-left bg-gray-50/60 dark:bg-gray-900/30 hover:bg-gray-100/70 dark:hover:bg-gray-800/50 transition-colors"
+                className="w-full flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2.5 text-left bg-gray-50/60 dark:bg-gray-900/30 hover:bg-gray-100/70 dark:hover:bg-gray-800/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 dark:focus-visible:ring-indigo-400"
             >
                 <span className="flex items-center gap-2 min-w-0">
                     {isOpen ? <ChevronDown size={16} className="text-icon-muted shrink-0" /> : <ChevronRight size={16} className="text-icon-muted shrink-0" />}
@@ -214,16 +321,12 @@ const ProjectGroup = ({ project, isOpen, onToggle }) => {
                             <AlertTriangle size={13} className="shrink-0 mt-0.5" /> Could not check this project: {formatErrorMessage(raw.error)}
                         </p>
                     )}
-                    {(changes || raw.enqueue?.message) && (
+                    {(changesText || raw.enqueue?.message) && (
                         <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                            {[changes, raw.enqueue?.message].filter(Boolean).join(' · ')}
+                            {[changesText, raw.enqueue?.message].filter(Boolean).join(' · ')}
                         </p>
                     )}
-                    {rows.length > 0 && (
-                        <ul className="max-h-72 overflow-y-auto divide-y divide-gray-100 dark:divide-gray-800">
-                            {rows.map((row) => <EpisodeRow key={row.episode_name} projectName={name} row={row} />)}
-                        </ul>
-                    )}
+                    {rows.length > 0 && <EpisodeList projectName={name} rows={rows} />}
                     <Link
                         to={`/project/${encodeURIComponent(name)}`}
                         className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
@@ -234,7 +337,9 @@ const ProjectGroup = ({ project, isOpen, onToggle }) => {
             )}
         </div>
     );
-};
+});
+
+ProjectGroup.displayName = 'ProjectGroup';
 
 const LibraryTranslationCheck = () => {
     const toast = useToast();
@@ -337,35 +442,18 @@ const LibraryTranslationCheck = () => {
     const busy = starting || running;
     const result = running ? null : (job?.result || null);
 
-    const projects = useMemo(() => {
-        const list = (result?.projects || []).map(summarizeProject).filter((p) => p.visible);
-        return list.sort((a, b) => b.issues - a.issues || String(a.name).localeCompare(String(b.name)));
-    }, [result]);
-
-    const totals = result?.totals || {};
-    const stat = (totalKey, countKey) => Math.max(toCount(totals[totalKey]), projects.reduce((n, p) => n + p.counts[countKey], 0));
-    const n = {
-        checked: toCount(totals.episodes_checked),
-        incomplete: stat('incomplete', 'incomplete'),
-        misplaced: stat('misplaced', 'misplaced'),
-        imported: stat('misplaced_imported', 'imported'),
-        broken: stat('broken', 'broken'),
-    };
-    // Per-kind detail decides whether a plain repair has anything to do (it leaves mixed alphabets alone).
-    const fixableLines = projects.reduce((sum, p) => sum + p.rows.reduce((s, r) => s + brokenGroups(r.broken).fixable, 0), 0);
-    const mixedLines = projects.reduce((sum, p) => sum + p.rows.reduce((s, r) => s + brokenGroups(r.broken).mixed, 0), 0);
-    const canRepair = n.broken > 0 && (fixableLines > 0 || mixedLines === 0);
-    const canQueue = n.incomplete + n.misplaced + n.broken > 0;
-    const changes = result ? libraryChanges(result) : { text: '', enqueued: 0 };
-    const showQueueLink = canQueue || changes.enqueued > 0;
+    const { projects, totals, n, canRepair, canQueue, changes, showQueueLink } = useMemo(() => summarizeResult(result), [result]);
 
     const progress = job?.progress || {};
     const total = toCount(progress.total);
     const done = total > 0 ? Math.min(toCount(progress.done), total) : toCount(progress.done);
     const pct = total > 0 ? Math.round((done / total) * 100) : 0;
 
-    const isOpen = (name) => open[name] ?? projects.length === 1;
-    const toggle = (name) => setOpen((prev) => ({ ...prev, [name]: !isOpen(name) }));
+    const openByDefault = projects.length === 1;
+    const isOpen = (name) => open[name] ?? openByDefault;
+    const toggle = useCallback((name) => (
+        setOpen((prev) => ({ ...prev, [name]: !(prev[name] ?? openByDefault) }))
+    ), [openByDefault]);
     const setAllOpen = (value) => setOpen(Object.fromEntries(projects.map((p) => [p.name, value])));
     const allOpen = projects.length > 0 && projects.every((p) => isOpen(p.name));
 
@@ -399,7 +487,7 @@ const LibraryTranslationCheck = () => {
                     </div>
                     <div
                         className="h-2 rounded-full bg-gray-100 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 overflow-hidden"
-                        role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
+                        role="progressbar" aria-label={progress.project ? `${activityLabel(job.options)} ${progress.project}` : `${activityLabel(job.options)} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
                     >
                         <div
                             className={`h-full rounded-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-500 ${total > 0 ? '' : 'motion-safe:animate-pulse'}`}
@@ -410,20 +498,20 @@ const LibraryTranslationCheck = () => {
             )}
 
             {!loaded && (
-                <div className="flex items-center gap-2 text-xs text-muted">
-                    <Loader2 size={12} className="motion-safe:animate-spin" /> Loading the last result…
+                <div role="status" className="flex items-center gap-2 text-xs text-muted">
+                    <Loader2 size={12} className="motion-safe:animate-spin" aria-hidden="true" /> Loading the last result…
                 </div>
             )}
 
             {loaded && loadFailed && !job && (
-                <p className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
-                    <AlertTriangle size={13} className="shrink-0" /> Could not load the last library check. You can still start a new one.
+                <p role="status" className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
+                    <AlertTriangle size={13} className="shrink-0" aria-hidden="true" /> Could not load the last library check. You can still start a new one.
                 </p>
             )}
 
             {job?.status === 'error' && (
-                <div className="flex items-start gap-2 p-3 rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50/60 dark:bg-rose-950/20 text-xs text-rose-700 dark:text-rose-400">
-                    <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <div role="alert" className="flex items-start gap-2 p-3 rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50/60 dark:bg-rose-950/20 text-xs text-rose-700 dark:text-rose-400">
+                    <AlertTriangle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
                     <span>The last library check failed: {formatErrorMessage(job.error) || 'unknown error'}</span>
                 </div>
             )}
@@ -457,16 +545,16 @@ const LibraryTranslationCheck = () => {
                     </div>
 
                     {changes.text && (
-                        <div className="flex items-start gap-2 p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/20 text-xs text-emerald-800 dark:text-emerald-300">
-                            <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
+                        <div role="status" className="flex items-start gap-2 p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/20 text-xs text-emerald-800 dark:text-emerald-300">
+                            <CheckCircle2 size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
                             <span>{changes.text}. Run the check again to see what is left.</span>
                         </div>
                     )}
 
                     {projects.length === 0 ? (
                         !changes.text && (
-                            <p className="flex items-center gap-1.5 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-                                <CheckCircle2 size={16} /> Every translated episode in the library looks complete.
+                            <p role="status" className="flex items-center gap-1.5 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                                <CheckCircle2 size={16} aria-hidden="true" /> Every translated episode in the library looks complete.
                             </p>
                         )
                     ) : (
@@ -483,7 +571,7 @@ const LibraryTranslationCheck = () => {
                                 )}
                             </div>
                             {projects.map((p) => (
-                                <ProjectGroup key={p.name} project={p} isOpen={isOpen(p.name)} onToggle={() => toggle(p.name)} />
+                                <ProjectGroup key={p.name} project={p} isOpen={isOpen(p.name)} onToggle={toggle} />
                             ))}
                             {n.imported > 0 && (
                                 <p className="text-[11px] text-muted">
