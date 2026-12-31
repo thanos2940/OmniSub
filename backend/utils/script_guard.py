@@ -330,16 +330,19 @@ def scrub_rows(
     return total
 
 
-def flag_rows(rows: List[Dict], target_lang_code: str) -> int:
+def flag_rows(rows: List[Dict], target_lang_code: str, primary_code: Optional[str] = None) -> int:
     """Flag rows still carrying wrong-script text as ``needs_review``.
 
     For lanes with no repair pass (the Batch API path), so the contamination at
-    least surfaces in the review queue instead of shipping silently.
+    least surfaces in the review queue instead of shipping silently. ``translated``
+    is only read when the target is the primary language: in a secondary run a row
+    without its own translation is a gap, not wrong-script text.
     """
     flagged = 0
     for row in rows:
-        translated = ((row.get("translations", {}) or {}).get(target_lang_code)
-                      or row.get("translated") or "")
+        translated = (row.get("translations", {}) or {}).get(target_lang_code) or ""
+        if not translated and target_lang_code == primary_code:
+            translated = row.get("translated") or ""
         if not translated:
             continue
         issues = foreign_issues(row.get("original") or "", translated, target_lang_code)

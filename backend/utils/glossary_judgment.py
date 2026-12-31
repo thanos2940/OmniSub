@@ -22,10 +22,12 @@ import json
 import logging
 import re
 import threading
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Set
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
+from utils import text_normalize
 from utils.text_normalize import tokens_match_case
 
 logger = logging.getLogger("omnisub.glossary")
@@ -243,6 +245,12 @@ class Matcher:
         self.max_n = 1
         self.vocab = vocab or set()
         self.ambiguous: Dict[int, bool] = {}
+        self._case_tokens: Dict[int, List[str]] = {}
+        self._target_tokens_cache: Dict[Tuple[str, str], List[str]] = {}
+        self._target_stems_cache: Dict[Tuple[str, str], List[str]] = {}
+        self._target_nfc_tokens_cache: Dict[Tuple[str, str], List[str]] = {}
+        self._target_substring_cache: Dict[str, Tuple[str, Optional[re.Pattern]]] = {}
+        self._greek_stem_cache: Dict[str, str] = {}
         for t in terms:
             if not isinstance(t, dict) or not (t.get("term") or "").strip():
                 continue
@@ -251,6 +259,8 @@ class Matcher:
                 continue
             self.index[_key(toks)].append(t)
             self.ambiguous[id(t)] = is_ambiguous(t, self.vocab)
+            if t.get("case_sensitive"):
+                self._case_tokens[id(t)] = toks
             self.max_n = max(self.max_n, min(len(toks), 8))
 
     def _as_term(self, word: str, start: int, plain: str) -> bool:
@@ -261,11 +271,57 @@ class Matcher:
         before = plain[:start].rstrip()
         return word[:1].isupper() and bool(before) and before[-1] not in _SENTENCE_STOP
 
-    @staticmethod
-    def _case_ok(term: Dict, span: List[str]) -> bool:
+    def _case_ok(self, term: Dict, span: List[str]) -> bool:
         if not term.get("case_sensitive"):
             return True
-        return tokens_match_case(_TOKEN.findall(term["term"]), span, allow_inflection=True)
+        expected = self._case_tokens.get(id(term))
+        if expected is None:
+            expected = _TOKEN.findall(term["term"])
+        return tokens_match_case(expected, span, allow_inflection=True)
+
+    def _stem_greek_token(self, token: str) -> str:
+        stem = self._greek_stem_cache.get(token)
+        if stem is None:
+            stem = text_normalize.stem_greek(token)
+            self._greek_stem_cache[token] = stem
+        return stem
+
+    def _target_tokens(self, lang_code: str, translation: str) -> List[str]:
+        key = (lang_code, translation)
+        tokens = self._target_tokens_cache.get(key)
+        if tokens is None:
+            tokens = text_normalize.tokenize_and_normalize(translation, lang_code, stem_tokens=False)
+            self._target_tokens_cache[key] = tokens
+        return tokens
+
+    def _target_stems(self, lang_code: str, translation: str, tokens: List[str]) -> List[str]:
+        key = (lang_code, translation)
+        stems = self._target_stems_cache.get(key)
+        if stems is None:
+            stems = [self._stem_greek_token(tok) for tok in tokens]
+            self._target_stems_cache[key] = stems
+        return stems
+
+    def _target_nfc_tokens(self, lang_code: str, translation: str, tokens: List[str]) -> List[str]:
+        key = (lang_code, translation)
+        nfc = self._target_nfc_tokens_cache.get(key)
+        if nfc is None:
+            nfc = [unicodedata.normalize("NFC", tok) for tok in tokens]
+            self._target_nfc_tokens_cache[key] = nfc
+        return nfc
+
+    def _target_substring(self, translation: str) -> Tuple[str, Optional[re.Pattern]]:
+        cached = self._target_substring_cache.get(translation)
+        if cached is None:
+            norm_term = text_normalize._normalize_for_substring(translation)
+            pattern = (
+                text_normalize._compile_ascii_boundary_pattern(norm_term)
+                if norm_term and text_normalize._is_ascii_or_latin_term(norm_term)
+                else None
+            )
+            cached = (norm_term, pattern)
+            self._target_substring_cache[translation] = cached
+        return cached
 
     def find(
         self,
@@ -349,13 +405,71 @@ GLOSSARY_INSTRUCTION = (
 def missing_terms(source: str, translation: str, matcher: Matcher, target_language: str = "Greek") -> List[Dict]:
     """Glossary terms used in ``source`` whose rendering is missing from ``translation``.
     Ambiguous terms are left to the translator's judgment."""
-    from utils.text_normalize import contains_term
-    out = []
-    for t in matcher.find(source):
-        if t.get("ambiguous") or t.get("keep_original") or not (t.get("translation") or "").strip():
+    checkable = [
+        t for t in matcher.find(source)
+        if not t.get("ambiguous")
+        and not t.get("keep_original")
+        and (t.get("translation") or "").strip()
+    ]
+    if not checkable:
+        return []
+    if not translation:
+        return checkable
+
+    lang_code, is_non_space_delimited, is_korean = text_normalize._resolve_language_mode(target_language)
+
+    if is_non_space_delimited:
+        norm_line = text_normalize._normalize_for_substring(translation)
+        if not norm_line:
+            return checkable
+        out: List[Dict] = []
+        for t in checkable:
+            norm_term, pattern = matcher._target_substring(t["translation"])
+            if text_normalize._match_non_space_delimited(norm_line, norm_term, pattern=pattern):
+                continue
+            out.append(t)
+        return out
+
+    line_tokens = text_normalize.tokenize_and_normalize(translation, lang_code, stem_tokens=False)
+    if not line_tokens:
+        return checkable
+
+    prepared = text_normalize.PreparedTarget(tokens=line_tokens, token_set=set(line_tokens))
+    use_stemming = lang_code == "el"
+    is_sublist = text_normalize.is_sublist
+    out: List[Dict] = []
+
+    for t in checkable:
+        tgt_text = t["translation"]
+        tgt_tokens = matcher._target_tokens(lang_code, tgt_text)
+        if not tgt_tokens:
+            out.append(t)
             continue
-        if contains_term(translation or "", t["translation"], lang=target_language, normalization=True, stemming=True):
+
+        if len(tgt_tokens) == 1:
+            if tgt_tokens[0] in prepared.token_set:
+                continue
+        elif tgt_tokens[0] in prepared.token_set and is_sublist(tgt_tokens, prepared.tokens):
             continue
+
+        if is_korean:
+            if prepared.nfc_tokens is None:
+                prepared.nfc_tokens = [unicodedata.normalize("NFC", tok) for tok in prepared.tokens]
+            tgt_nfc_tokens = matcher._target_nfc_tokens(lang_code, tgt_text, tgt_tokens)
+            if text_normalize._korean_tokens_contain(prepared.nfc_tokens, tgt_nfc_tokens):
+                continue
+
+        if use_stemming:
+            if prepared.stems is None:
+                prepared.stems = [matcher._stem_greek_token(tok) for tok in prepared.tokens]
+                prepared.stem_set = set(prepared.stems)
+            tgt_stems = matcher._target_stems(lang_code, tgt_text, tgt_tokens)
+            if len(tgt_stems) == 1:
+                if tgt_stems[0] in prepared.stem_set:
+                    continue
+            elif tgt_stems[0] in prepared.stem_set and is_sublist(tgt_stems, prepared.stems):
+                continue
+
         out.append(t)
     return out
 

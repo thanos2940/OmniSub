@@ -1,11 +1,11 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useDeferredValue } from 'react';
 import { motion } from 'framer-motion';
-import { Download, Book, X, Save, Trash2, Search, FolderOutput, ArrowUp, ArrowDown, RotateCcw, Loader2, RefreshCw, Check } from 'lucide-react';
+import { Download, Book, X, Save, Trash2, Search, FolderOutput, ArrowUp, ArrowDown, RotateCcw, Loader2, RefreshCw, Check, Undo2 } from 'lucide-react';
 import GlossaryEditor from './GlossaryEditor';
 import ReviewLineResolver from './ReviewLineResolver';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
-import { Button, Modal } from './ui';
+import { Button, IconButton, Modal } from './ui';
 import { useDialogs } from '../context/DialogContext';
 import { useVirtualList } from '../hooks/useVirtualList';
 
@@ -53,6 +53,51 @@ function isTranslatable(item) {
     return true;
 }
 
+function getCueKey(item, idx) {
+    return item.id ?? idx;
+}
+
+function getCueFlags(item) {
+    return {
+        isUntranslated: isTranslatable(item) && !item.translated && !item.needs_review,
+        isReview: !!item.needs_review,
+        isEdited: !!(item.is_edited || item.tm_user_edited),
+    };
+}
+
+function matchesCueStatus(flags, filterStatus) {
+    if (filterStatus === 'untranslated') return flags.isUntranslated;
+    if (filterStatus === 'review') return flags.isReview;
+    if (filterStatus === 'edited') return flags.isEdited;
+    return true;
+}
+
+function getCachedStaticLower(cache, key, item) {
+    const original = item.original || '';
+    const timecode = item.timecode || '';
+    const cached = cache.get(key);
+    if (cached && cached.original === original && cached.timecode === timecode) {
+        return cached;
+    }
+    const entry = {
+        original,
+        originalLower: original.toLowerCase(),
+        timecode,
+        timecodeLower: timecode.toLowerCase(),
+    };
+    cache.set(key, entry);
+    return entry;
+}
+
+function matchesCueQuery(cache, key, item, query) {
+    if (!query) return true;
+    const staticLower = getCachedStaticLower(cache, key, item);
+    if (staticLower.originalLower.includes(query) || staticLower.timecodeLower.includes(query)) {
+        return true;
+    }
+    return (item.translated || '').toLowerCase().includes(query);
+}
+
 // Memoized row: only re-renders when its own `item` (or isLoading/selected) changes. With
 // stable callbacks below, editing one line no longer re-renders the whole episode — big win
 // for long episodes where the old inline data.map() rebuilt every row on each keystroke.
@@ -83,17 +128,19 @@ const SubtitleRow = React.memo(function SubtitleRow({
             <input
                 type="checkbox"
                 checked={selected}
+                aria-label={`Select cue ${idx + 1}`}
                 onChange={() => onToggleSelect(item.id)}
                 className="w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
             />
             <span className="text-[10px] font-mono text-gray-300 dark:text-gray-600 select-none">{idx + 1}</span>
-            <button
+            <IconButton
+                icon={Trash2}
+                label={`Delete cue ${idx + 1}`}
+                density="compact"
+                size={13}
                 onClick={() => onDeleteLine(idx)}
-                className="opacity-0 group-hover:opacity-100 p-1 text-gray-300 dark:text-gray-600 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded transition-all"
-                title="Delete this line permanently"
-            >
-                <Trash2 size={13} />
-            </button>
+                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-gray-300 dark:text-gray-600 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20"
+            />
         </div>
     );
 
@@ -103,19 +150,21 @@ const SubtitleRow = React.memo(function SubtitleRow({
                 <input
                     type="checkbox"
                     checked={selected}
+                    aria-label={`Select cue ${idx + 1}`}
                     onChange={() => onToggleSelect(item.id)}
                     className="w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
                 />
                 <span className="font-bold text-gray-700 dark:text-gray-300">Cue #{idx + 1}</span>
                 <span className="font-mono text-[11px] text-muted">{item.timecode}</span>
             </div>
-            <button
+            <IconButton
+                icon={Trash2}
+                label={`Delete cue ${idx + 1}`}
+                density="compact"
+                size={13}
                 onClick={() => onDeleteLine(idx)}
-                className="p-1 text-icon-muted hover:text-red-500 rounded"
-                title="Delete this line permanently"
-            >
-                <Trash2 size={13} />
-            </button>
+                className="text-icon-muted hover:text-red-500"
+            />
         </div>
     );
 
@@ -177,6 +226,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                         <textarea
                             ref={textareaRef}
                             data-cue-idx={idx}
+                            aria-label={`Translation for cue ${idx + 1}`}
                             value={isPassthrough ? (item.original || '') : (item.translated || '')}
                             onChange={(e) => onChangeTranslation(item.id, e.target.value, idx)}
                             onKeyDown={(e) => {
@@ -190,7 +240,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                             disabled={isLoading || isPassthrough || retranslating}
                             readOnly={isPassthrough}
                             title={isPassthrough ? "This ASS event (karaoke/vector effect) is passed through unchanged." : undefined}
-                            className={`w-full h-full min-h-[72px] p-3 sm:p-4 pb-7 bg-transparent border-none outline-none resize-y text-gray-900 dark:text-gray-100 font-medium leading-relaxed focus:bg-white/50 dark:focus:bg-gray-800/50 focus:ring-2 transition-all placeholder:italic placeholder:text-muted disabled:opacity-50 focus:ring-indigo-500/20 ${isPassthrough ? 'text-muted italic' : ''}`}
+                            className={`w-full h-full min-h-[72px] p-3 sm:p-4 pb-7 bg-transparent border-none resize-y text-gray-900 dark:text-gray-100 font-medium leading-relaxed focus:bg-white/50 dark:focus:bg-gray-800/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 dark:focus-visible:ring-indigo-400 transition-all placeholder:italic placeholder:text-muted disabled:opacity-50 ${isPassthrough ? 'text-muted italic' : ''}`}
                         />
                         {retranslating && (
                             <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 bg-white/80 text-center dark:bg-gray-900/80" role="status">
@@ -290,9 +340,12 @@ const SubtitleRow = React.memo(function SubtitleRow({
     );
 });
 
-const EditorView = React.memo(function EditorView({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onPatchCue, onSave, isLoading, project, projectName, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
+const EditorView = React.memo(function EditorView({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onPatchCue, onSave, isLoading, project, projectName, parentProject, suppressedTerms, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
     const { confirm } = useDialogs();
     const [showGlossary, setShowGlossary] = useState(false);
+    const [glossaryDirty, setGlossaryDirty] = useState(false);
+    const [savingGlossary, setSavingGlossary] = useState(false);
+    const [shiftUndo, setShiftUndo] = useState(null);   // { before, after }: the lines around the last Shift up / down
     const [selected, setSelected] = useState(new Set());
     const [filterStatus, setFilterStatus] = useState('all'); // all, untranslated, review, edited
     const [searchQuery, setSearchQuery] = useState('');
@@ -442,8 +495,39 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         }
 
         onDataUpdate(next);
+        setShiftUndo({ before: cur, after: next });
         setSelected(new Set());
     }, [selected, onDataUpdate, confirm]);
+
+    // One step back: every line the shift moved gets its text back; a line edited since keeps the edit.
+    const canUndoShift = shiftUndo?.before.length === data.length;
+    const handleUndoShift = useCallback(() => {
+        const { before, after } = shiftUndo;
+        onDataUpdate(dataRef.current.map((it, i) => {
+            const old = before[i];
+            const shifted = after[i];
+            if (it.id !== old.id || (it.translated || '') !== (shifted.translated || '')) return it;
+            return { ...it, translated: old.translated, is_edited: old.is_edited, needs_review: old.needs_review, review_issues: old.review_issues };
+        }));
+        setShiftUndo(null);
+    }, [shiftUndo, onDataUpdate]);
+    useEffect(() => { if (!dirty) setShiftUndo(null); }, [dirty]);
+    useEffect(() => { setShiftUndo(null); }, [projectName, episodeName, activeLanguage]);
+
+    // Ctrl+S / Cmd+S saves the episode. By the key's place too, for layouts whose S key types another letter (Greek σ).
+    const saveShortcutRef = useRef(null);
+    saveShortcutRef.current = dirty && !isLoading ? onSave : null;
+    useEffect(() => {
+        const onKeyDown = (e) => {
+            if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+            if (e.key?.toLowerCase() !== 's' && !(e.code === 'KeyS' && e.key?.charCodeAt(0) > 127)) return;
+            e.preventDefault();
+            if (e.repeat || document.querySelector('dialog[open]')) return;   // a dialog is open: not this page's save
+            saveShortcutRef.current?.();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, []);
 
     const handleDeleteSelected = async () => {
         const indexes = data
@@ -461,58 +545,181 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         }
     };
 
-    // Search + status filtering and status counts in a single pass. Each visible row keeps
-    // its true index into `data` so deletions and the review resolver still target the right line.
+    // Search + status filtering and status counts. Uses a per-cue cache of lowercased
+    // immutable search fields (`original`, `timecode`) and an incremental fast path for
+    // single-cue edits when visible row membership stays unchanged so typing does not
+    // re-scan the entire episode or trigger virtualizer offset rebuilds.
+    const staticSearchCacheRef = useRef(new Map());
+    const filterStateRef = useRef(null);
     const query = deferredSearchQuery.trim().toLowerCase();
-    const { visibleRows, counts } = useMemo(() => {
+    const { visibleRows, counts, keysVersion } = useMemo(() => {
+        const prev = filterStateRef.current;
+        if (prev && prev.data === data && prev.filterStatus === filterStatus && prev.query === query) {
+            return prev;
+        }
+
+        const searchCache = staticSearchCacheRef.current;
+        if (searchCache.size > data.length * 2 + 256) {
+            searchCache.clear();
+        }
+
+        if (
+            prev &&
+            prev.filterStatus === filterStatus &&
+            prev.query === query &&
+            prev.data.length === data.length
+        ) {
+            const changedIndices = [];
+            const MAX_INCREMENTAL_CHANGES = 16;
+            for (let i = 0; i < data.length; i++) {
+                if (data[i] !== prev.data[i]) {
+                    changedIndices.push(i);
+                    if (changedIndices.length > MAX_INCREMENTAL_CHANGES) break;
+                }
+            }
+
+            if (changedIndices.length === 0) {
+                const nextState = { ...prev, data };
+                filterStateRef.current = nextState;
+                return nextState;
+            }
+
+            if (changedIndices.length <= MAX_INCREMENTAL_CHANGES) {
+                let untranslated = prev.counts.untranslated;
+                let review = prev.counts.review;
+                let edited = prev.counts.edited;
+                let membershipChanged = false;
+
+                for (let c = 0; c < changedIndices.length; c++) {
+                    const idx = changedIndices[c];
+                    const prevItem = prev.data[idx];
+                    const item = data[idx];
+                    const oldFlags = getCueFlags(prevItem);
+                    const newFlags = getCueFlags(item);
+
+                    untranslated += (newFlags.isUntranslated ? 1 : 0) - (oldFlags.isUntranslated ? 1 : 0);
+                    review += (newFlags.isReview ? 1 : 0) - (oldFlags.isReview ? 1 : 0);
+                    edited += (newFlags.isEdited ? 1 : 0) - (oldFlags.isEdited ? 1 : 0);
+
+                    const prevKey = getCueKey(prevItem, idx);
+                    const nextKey = getCueKey(item, idx);
+                    const wasVisible = prev.idxToVisiblePos[idx] !== -1;
+                    const nowVisible =
+                        matchesCueStatus(newFlags, filterStatus) &&
+                        matchesCueQuery(searchCache, nextKey, item, query);
+
+                    if (wasVisible !== nowVisible || prevKey !== nextKey) {
+                        membershipChanged = true;
+                        break;
+                    }
+                }
+
+                if (!membershipChanged) {
+                    let nextVisibleRows = prev.visibleRows;
+                    let cloned = false;
+                    for (let c = 0; c < changedIndices.length; c++) {
+                        const idx = changedIndices[c];
+                        const visPos = prev.idxToVisiblePos[idx];
+                        if (visPos !== -1) {
+                            if (!cloned) {
+                                nextVisibleRows = prev.visibleRows.slice();
+                                cloned = true;
+                            }
+                            nextVisibleRows[visPos] = { item: data[idx], idx };
+                        }
+                    }
+
+                    const nextCounts =
+                        untranslated === prev.counts.untranslated &&
+                        review === prev.counts.review &&
+                        edited === prev.counts.edited &&
+                        data.length === prev.counts.all
+                            ? prev.counts
+                            : { all: data.length, untranslated, review, edited };
+
+                    const nextState = {
+                        data,
+                        filterStatus,
+                        query,
+                        visibleRows: nextVisibleRows,
+                        counts: nextCounts,
+                        idxToVisiblePos: prev.idxToVisiblePos,
+                        keysVersion: prev.keysVersion,
+                    };
+                    filterStateRef.current = nextState;
+                    return nextState;
+                }
+            }
+        }
+
         const rows = [];
+        const idxToVisiblePos = new Int32Array(data.length);
+        idxToVisiblePos.fill(-1);
         let untranslated = 0;
         let review = 0;
         let edited = 0;
         for (let idx = 0; idx < data.length; idx++) {
             const item = data[idx];
-            const isUntranslated = isTranslatable(item) && !item.translated && !item.needs_review;
-            const isReview = !!item.needs_review;
-            const isEdited = !!(item.is_edited || item.tm_user_edited);
+            const flags = getCueFlags(item);
 
-            if (isUntranslated) untranslated++;
-            if (isReview) review++;
-            if (isEdited) edited++;
-
-            const matchesStatus =
-                filterStatus === 'untranslated' ? isUntranslated
-                : filterStatus === 'review' ? isReview
-                : filterStatus === 'edited' ? isEdited
-                : true;
+            if (flags.isUntranslated) untranslated++;
+            if (flags.isReview) review++;
+            if (flags.isEdited) edited++;
 
             if (
-                matchesStatus &&
-                (!query ||
-                    (item.original || '').toLowerCase().includes(query) ||
-                    (item.translated || '').toLowerCase().includes(query) ||
-                    (item.timecode || '').toLowerCase().includes(query))
+                matchesCueStatus(flags, filterStatus) &&
+                matchesCueQuery(searchCache, getCueKey(item, idx), item, query)
             ) {
+                idxToVisiblePos[idx] = rows.length;
                 rows.push({ item, idx });
             }
         }
-        return {
+
+        let nextKeysVersion = prev ? prev.keysVersion : 0;
+        if (prev) {
+            if (rows.length !== prev.visibleRows.length) {
+                nextKeysVersion = prev.keysVersion + 1;
+            } else {
+                for (let i = 0; i < rows.length; i++) {
+                    const prevRow = prev.visibleRows[i];
+                    const curRow = rows[i];
+                    if (getCueKey(prevRow.item, prevRow.idx) !== getCueKey(curRow.item, curRow.idx)) {
+                        nextKeysVersion = prev.keysVersion + 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const nextCounts =
+            prev &&
+            untranslated === prev.counts.untranslated &&
+            review === prev.counts.review &&
+            edited === prev.counts.edited &&
+            data.length === prev.counts.all
+                ? prev.counts
+                : { all: data.length, untranslated, review, edited };
+
+        const nextState = {
+            data,
+            filterStatus,
+            query,
             visibleRows: rows,
-            counts: {
-                all: data.length,
-                untranslated,
-                review,
-                edited,
-            },
+            counts: nextCounts,
+            idxToVisiblePos,
+            keysVersion: nextKeysVersion,
         };
+        filterStateRef.current = nextState;
+        return nextState;
     }, [data, filterStatus, query]);
 
     const visibleRowsRef = useRef(visibleRows);
     visibleRowsRef.current = visibleRows;
 
     const getVirtualItemKey = useCallback((index) => {
-        const row = visibleRows[index];
+        const row = visibleRowsRef.current[index];
         return row ? (row.item.id ?? row.idx) : index;
-    }, [visibleRows]);
+    }, []);
 
     const {
         scrollContainerRef,
@@ -528,6 +735,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     } = useVirtualList({
         count: visibleRows.length,
         getItemKey: getVirtualItemKey,
+        keysVersion,
         estimateSize: 96,
         overscan: 10,
         fallbackCount: 60,
@@ -537,6 +745,21 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         () => visibleRows.slice(startIndex, endIndex),
         [visibleRows, startIndex, endIndex]
     );
+    const renderedRowsRef = useRef(renderedRows);
+    renderedRowsRef.current = renderedRows;
+
+    const renderedReviewKeysSignature = useMemo(() => {
+        let sig = '';
+        for (let i = 0; i < renderedRows.length; i++) {
+            const { item, idx } = renderedRows[i];
+            if (!item.needs_review) continue;
+            const text = item.translated || '';
+            if (!text.trim()) continue;
+            const rowKey = item.id != null ? String(item.id) : `idx-${idx}`;
+            sig = sig ? `${sig},${rowKey}` : rowKey;
+        }
+        return sig;
+    }, [renderedRows]);
 
     const registerTextarea = useCallback((cueIdx, el) => {
         if (el) {
@@ -596,6 +819,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     }, []);
 
     useEffect(() => {
+        staticSearchCacheRef.current.clear();
         abortInFlightBatches();
         batchRequestIdRef.current += 1;
         fetchedConformanceKeysRef.current = new Set();
@@ -609,11 +833,13 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     }, [filterStatus, query, abortInFlightBatches]);
 
     useEffect(() => {
+        void renderedReviewKeysSignature;
         if (!projectName || !hasBatchConformance) return;
 
+        const currentRenderedRows = renderedRowsRef.current;
         const pendingRows = [];
-        for (let i = 0; i < renderedRows.length; i++) {
-            const { item, idx } = renderedRows[i];
+        for (let i = 0; i < currentRenderedRows.length; i++) {
+            const { item, idx } = currentRenderedRows[i];
             if (!item.needs_review) continue;
             const text = item.translated || '';
             if (!text.trim()) continue;
@@ -670,7 +896,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
             .finally(() => {
                 inFlightBatchesRef.current.delete(batchEntry);
             });
-    }, [projectName, episodeName, filterStatus, query, renderedRows, hasBatchConformance]);
+    }, [projectName, episodeName, filterStatus, query, renderedReviewKeysSignature, hasBatchConformance]);
 
     const handleSearchChange = useCallback((e) => {
         setSearchQuery(e.target.value);
@@ -726,7 +952,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     const handleDownload = async () => {
         setDownloading(true);
         try {
-            if (dirty && onSave) await onSave();
+            if (dirty && onSave && (await onSave()) === false) return;   // onSave said why
             const lang = activeLanguage && activeLanguage !== project?.target_language ? activeLanguage : null;
             await api.downloadEpisode(projectName, episodeName, lang);
         } catch (err) {
@@ -737,6 +963,22 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         }
     };
 
+    // The dialog closes only once the terms are saved; a failed save keeps it open with the edits in it.
+    const handleSaveGlossary = async (...args) => {
+        setSavingGlossary(true);
+        try {
+            const saved = await onUpdateGlossary?.(...args);
+            if (saved !== false) setShowGlossary(false);
+            return saved;
+        } finally {
+            setSavingGlossary(false);
+        }
+    };
+    const confirmCloseGlossary = () => !glossaryDirty || confirm({
+        title: 'Discard your changes?', message: 'The glossary edits are not saved yet.',
+        confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
+    });
+
     return (
         <motion.div
             initial={{ opacity: 0 }}
@@ -746,7 +988,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
             {/* Header */}
             <header className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 px-4 py-3 sm:px-6 sm:py-4 flex flex-wrap justify-between items-center gap-2 shadow-sm z-10">
                 <div className="flex items-center gap-4">
-                    <h1 className="hidden text-base font-semibold text-gray-900 dark:text-white sm:block">Translation editor</h1>
+                    <h2 className="hidden text-base font-semibold text-gray-900 dark:text-white sm:block">Translation editor</h2>
                     <Button size="sm" icon={Book} onClick={() => setShowGlossary(true)}>Glossary</Button>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 sm:gap-3">
@@ -766,7 +1008,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                         title={dirty ? 'Save the changes and download the subtitle file' : 'Download the subtitle file'}>
                         Download
                     </Button>
-                    <Button variant="primary" icon={Save} onClick={() => onSave()} disabled={isLoading}
+                    <Button variant="primary" icon={Save} onClick={() => onSave()} disabled={isLoading || !dirty} loading={isLoading}
                         title={hasMediaPath ? 'Save the changes (the subtitle next to the video is written again)' : 'Save the changes'}>
                         Save changes
                     </Button>
@@ -780,14 +1022,20 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                     <input
                         type="text"
                         placeholder="Search original or translated text..."
+                        aria-label="Search original or translated text"
                         value={searchQuery}
                         onChange={handleSearchChange}
                         className="w-full pl-9 pr-8 py-1.5 text-sm bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 text-gray-900 dark:text-gray-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-gray-800"
                     />
                     {searchQuery && (
-                        <button onClick={handleClearSearch} className="absolute right-2 top-2 text-icon-muted hover:text-gray-600 dark:hover:text-gray-300">
-                            <X size={14} />
-                        </button>
+                        <IconButton
+                            icon={X}
+                            label="Clear search"
+                            density="compact"
+                            size={14}
+                            onClick={handleClearSearch}
+                            className="absolute right-1.5 top-1 text-icon-muted hover:text-gray-600 dark:hover:text-gray-300"
+                        />
                     )}
                 </div>
                 <div className="flex gap-1.5">
@@ -810,6 +1058,12 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                         </button>
                     ))}
                 </div>
+                {canUndoShift && (
+                    <Button size="sm" icon={Undo2} onClick={handleUndoShift} disabled={isLoading}
+                        title="Put the translations back where they were before the last shift">
+                        Undo shift
+                    </Button>
+                )}
                 {selected.size > 0 && (
                     <div className="flex items-center gap-2 ml-auto">
                         <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">{selected.size} selected</span>
@@ -867,6 +1121,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                                 checked={allVisibleSelected}
                                 onChange={handleToggleSelectVisible}
                                 disabled={visibleRows.length === 0}
+                                aria-label="Select all visible lines"
                                 className="w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
                                 title="Select all visible lines"
                             />
@@ -938,17 +1193,19 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                 title="Glossary"
                 subtitle="Names and terms, and how this show translates them."
                 width="full"
+                dirty={glossaryDirty}
+                onBeforeClose={confirmCloseGlossary}
                 className="h-[calc(100dvh-2rem)]"
                 bodyClassName="p-0 bg-gray-50 dark:bg-gray-900/50 flex flex-col overflow-hidden"
             >
                 <GlossaryEditor
                     glossary={glossary}
-                    onSave={(updatedGlossary, globalSave) => {
-                        if (onUpdateGlossary) onUpdateGlossary(updatedGlossary, globalSave);
-                        setShowGlossary(false);
-                    }}
-                    onCancel={() => setShowGlossary(false)}
-                    isSaving={isLoading}
+                    onSave={handleSaveGlossary}
+                    onDirtyChange={setGlossaryDirty}
+                    isSaving={isLoading || savingGlossary}
+                    projectName={projectName}
+                    parentProject={parentProject}
+                    suppressedTerms={suppressedTerms}
                     onUpdateTermsInScenes={onUpdateTermsInScenes}
                 />
             </Modal>

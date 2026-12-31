@@ -17,6 +17,7 @@ runs on the export copy only (the editor's data is never touched):
 
 from __future__ import annotations
 
+import bisect
 import re
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -73,6 +74,25 @@ def text_width(text: str, fs: float, bold: bool = False) -> float:
     return len(text) * FALLBACK_EM * fs
 
 
+_WidthCache = Dict[Tuple[str, float, bool], float]
+
+
+def _cached_text_width(
+    text: str,
+    fs: float,
+    bold: bool,
+    width_cache: Optional[_WidthCache] = None,
+) -> float:
+    if width_cache is None:
+        return text_width(text, fs, bold)
+    key = (text, fs, bold)
+    w = width_cache.get(key)
+    if w is None:
+        w = text_width(text, fs, bold)
+        width_cache[key] = w
+    return w
+
+
 def _normalize_sign_text(text: str) -> str:
     """Normalize ASS line-break/space escapes and strip leaked override blocks.
 
@@ -87,9 +107,13 @@ def _normalize_sign_text(text: str) -> str:
     return _ass_text_to_plain(_plain_to_ass_text(text))
 
 
-def wrap_words(text: str, fs: float, bold: bool, limit: float) -> Optional[List[str]]:
-    """Greedy word wrap of ``text`` (existing newlines kept) to ``limit`` px, or None if a
-    single word is wider than the limit."""
+def _wrap_words(
+    text: str,
+    fs: float,
+    bold: bool,
+    limit: float,
+    width_cache: Optional[_WidthCache] = None,
+) -> Optional[List[str]]:
     out: List[str] = []
     for hard in _normalize_sign_text(text).split("\n"):
         words = hard.split()
@@ -97,19 +121,25 @@ def wrap_words(text: str, fs: float, bold: bool, limit: float) -> Optional[List[
             out.append("")
             continue
         line = words[0]
-        if text_width(line, fs, bold) > limit:
+        if _cached_text_width(line, fs, bold, width_cache) > limit:
             return None
         for w in words[1:]:
             trial = f"{line} {w}"
-            if text_width(trial, fs, bold) <= limit:
+            if _cached_text_width(trial, fs, bold, width_cache) <= limit:
                 line = trial
             else:
                 out.append(line)
                 line = w
-                if text_width(line, fs, bold) > limit:
+                if _cached_text_width(line, fs, bold, width_cache) > limit:
                     return None
         out.append(line)
     return out
+
+
+def wrap_words(text: str, fs: float, bold: bool, limit: float) -> Optional[List[str]]:
+    """Greedy word wrap of ``text`` (existing newlines kept) to ``limit`` px, or None if a
+    single word is wider than the limit."""
+    return _wrap_words(text, fs, bold, limit)
 
 
 class _Item:
@@ -166,19 +196,82 @@ def _room(it: _Item, frame_w: float) -> float:
     return max(r1, r2)
 
 
-def _widest(it: _Item) -> float:
-    return max((text_width(l, it.fs, it.bold) for l in it.text.split("\n")), default=0.0) * it.fscx / 100.0
+def _widest(it: _Item, width_cache: Optional[_WidthCache] = None) -> float:
+    return (
+        max((_cached_text_width(l, it.fs, it.bold, width_cache) for l in it.text.split("\n")), default=0.0)
+        * it.fscx
+        / 100.0
+    )
 
 
-def fit_translated_sign_group(
+class _ItemIntervalIndex:
+    """Start-sorted prefix-max-end interval index with precomputed item geometry.
+
+    Preserves exact ``other.start < end and other.end > start`` overlap semantics,
+    including nested, zero-duration, and inverted intervals.
+    """
+
+    __slots__ = ("_entries", "_starts", "_prefix_max_end")
+
+    def __init__(self, items: List[_Item], width_cache: Optional[_WidthCache] = None) -> None:
+        sorted_items = sorted(items, key=lambda it: it.start)
+        starts: List[float] = []
+        prefix_max_end: List[float] = []
+        entries: List[Tuple[_Item, float, float, float, float, float]] = []
+        running_max = None
+        for it in sorted_items:
+            starts.append(it.start)
+            end = it.end
+            if running_max is None or end > running_max:
+                running_max = end
+            prefix_max_end.append(running_max)
+            o_top, o_bot = _vband(it, it.lines)
+            ox0, ox1 = _hspan(it, _widest(it, width_cache))
+            entries.append((it, end, o_top, o_bot, ox0, ox1))
+        self._entries = entries
+        self._starts = starts
+        self._prefix_max_end = prefix_max_end
+
+    def collides(
+        self,
+        it: _Item,
+        grown_strips: List[Tuple[float, float]],
+        x0: float,
+        x1: float,
+        exclude: Optional[Set[_Item]] = None,
+    ) -> bool:
+        starts = self._starts
+        if not starts:
+            return False
+        pos = bisect.bisect_left(starts, it.end) - 1
+        if pos < 0:
+            return False
+        entries = self._entries
+        prefix_max_end = self._prefix_max_end
+        start = it.start
+        while pos >= 0 and prefix_max_end[pos] > start:
+            other, o_end, o_top, o_bot, ox0, ox1 = entries[pos]
+            if (
+                o_end > start
+                and other is not it
+                and (not exclude or other not in exclude)
+            ):
+                if ox1 > x0 and ox0 < x1:
+                    for grew_top, grew_bot in grown_strips:
+                        if o_bot > grew_top and o_top < grew_bot:
+                            return True
+            pos -= 1
+        return False
+
+
+def _fit_translated_sign_group(
     group: List[_Item],
     frame_w: float,
     all_items: List[_Item],
+    *,
+    item_index: Optional[_ItemIntervalIndex] = None,
+    width_cache: Optional[_WidthCache] = None,
 ) -> int:
-    """Fit a group of frames belonging to the same animated/panning sign consistently.
-    All frames in the group receive the identical line wrap or proportional fscx/fs scaling
-    based on the most constrained frame (``min_ratio``) to prevent visual jitter while
-    preserving per-frame zoom/scale animations."""
     if not group:
         return 0
 
@@ -189,7 +282,7 @@ def fit_translated_sign_group(
         if room <= 0:
             continue
         on_screen.append((it, room))
-        widest = _widest(it)
+        widest = _widest(it, width_cache)
         if widest > 0:
             ratios.append(room / widest)
 
@@ -210,26 +303,32 @@ def fit_translated_sign_group(
         room / ((it.fscx / 100.0) * (it.fs / ref.fs))
         for it, room in active
     )
-    lines = wrap_words(ref.text, ref.fs, ref.bold, limit)
-    group_set = set(group)
-    collides = (
-        any(
-            _collides(it, all_items, len(lines), lines, frame_w, exclude=group_set)
+    lines = _wrap_words(ref.text, ref.fs, ref.bold, limit, width_cache)
+    if lines and len(lines) <= MAX_LINES and len(lines) > ref.lines:
+        group_set = set(group)
+        collides = any(
+            _collides(
+                it,
+                all_items,
+                len(lines),
+                lines,
+                frame_w,
+                exclude=group_set,
+                item_index=item_index,
+                width_cache=width_cache,
+            )
             for it in group
             if it.fscx > 0 and it.fs > 0
         )
-        if lines
-        else True
-    )
-    if lines and len(lines) <= MAX_LINES and len(lines) > ref.lines and not collides:
-        wrapped_text = _plain_to_ass_text("\n".join(lines))
-        changed = 0
-        for it in group:
-            if it.fscx <= 0 or it.fs <= 0:
-                continue
-            it.ev.text = it.prefix + wrapped_text + it.suffix
-            changed += 1
-        return changed
+        if not collides:
+            wrapped_text = _plain_to_ass_text("\n".join(lines))
+            changed = 0
+            for it in group:
+                if it.fscx <= 0 or it.fs <= 0:
+                    continue
+                it.ev.text = it.prefix + wrapped_text + it.suffix
+                changed += 1
+            return changed
 
     # 2. Scale each frame's fscx (and fs if needed) proportionally by min_ratio.
     changed = 0
@@ -248,6 +347,18 @@ def fit_translated_sign_group(
         it.ev.text = it.prefix + "{" + extra + "}" + plain_text + it.suffix
         changed += 1
     return changed
+
+
+def fit_translated_sign_group(
+    group: List[_Item],
+    frame_w: float,
+    all_items: List[_Item],
+) -> int:
+    """Fit a group of frames belonging to the same animated/panning sign consistently.
+    All frames in the group receive the identical line wrap or proportional fscx/fs scaling
+    based on the most constrained frame (``min_ratio``) to prevent visual jitter while
+    preserving per-frame zoom/scale animations."""
+    return _fit_translated_sign_group(group, frame_w, all_items)
 
 
 def _strip_transforms(prefix: str) -> str:
@@ -338,19 +449,31 @@ def fit_sign_events(subs, raw_items: List[Tuple]) -> int:
         if run:
             runs_by_text.setdefault(text_key, []).append(run)
 
+    width_cache: _WidthCache = {}
+    item_index = _ItemIntervalIndex(items, width_cache)
     changed = 0
     for runs in runs_by_text.values():
-        for merged_group in _merge_colocated_runs(runs):
-            changed += fit_translated_sign_group(merged_group, frame_w, items)
+        for merged_group in _merge_colocated_runs(runs, width_cache):
+            changed += _fit_translated_sign_group(
+                merged_group,
+                frame_w,
+                items,
+                item_index=item_index,
+                width_cache=width_cache,
+            )
     return changed
 
 
-def _items_colocated(a: _Item, b: _Item) -> bool:
+def _items_colocated(
+    a: _Item,
+    b: _Item,
+    width_cache: Optional[_WidthCache] = None,
+) -> bool:
     """Return True if two sign items overlap in time and share co-located initial geometry."""
     if a.start >= b.end or b.start >= a.end:
         return False
-    wa = _widest(a)
-    wb = _widest(b)
+    wa = _widest(a, width_cache)
+    wb = _widest(b, width_cache)
     if (wa <= 0 or wb <= 0) and a.x == b.x and a.y == b.y:
         return True
     ax0, ax1 = _hspan(a, wa)
@@ -366,14 +489,39 @@ def _items_colocated(a: _Item, b: _Item) -> bool:
     return v_overlap >= 0.5 * min_h
 
 
-def _merge_colocated_runs(runs: List[List[_Item]]) -> List[List[_Item]]:
+def _build_run_interval_lookup(
+    run: List[_Item],
+) -> Tuple[List[_Item], List[float], List[float]]:
+    """Build start-sorted items, starts, and prefix-max-end arrays for a run."""
+    if all(run[k].start <= run[k + 1].start for k in range(len(run) - 1)):
+        ordered = run
+    else:
+        ordered = sorted(run, key=lambda it: (it.start, it.end))
+    starts: List[float] = []
+    prefix_max_end: List[float] = []
+    running_max = None
+    for it in ordered:
+        starts.append(it.start)
+        end = it.end
+        if running_max is None or end > running_max:
+            running_max = end
+        prefix_max_end.append(running_max)
+    return ordered, starts, prefix_max_end
+
+
+def _merge_colocated_runs(
+    runs: List[List[_Item]],
+    width_cache: Optional[_WidthCache] = None,
+) -> List[List[_Item]]:
     """Merge runs with identical text when any item pair overlaps in time and geometry."""
     n = len(runs)
     if n <= 1:
         return runs
 
-    spans = [(run[0].start, max(it.end for it in run)) for run in runs]
+    spans = [(min(it.start for it in run), max(it.end for it in run)) for run in runs]
+    order = sorted(range(n), key=lambda idx: (spans[idx][0], spans[idx][1]))
     parent = list(range(n))
+    run_lookups: Dict[int, Tuple[List[_Item], List[float], List[float]]] = {}
 
     def find(i: int) -> int:
         while parent[i] != i:
@@ -381,14 +529,41 @@ def _merge_colocated_runs(runs: List[List[_Item]]) -> List[List[_Item]]:
             i = parent[i]
         return i
 
-    for i in range(n):
+    def _get_lookup(idx: int) -> Tuple[List[_Item], List[float], List[float]]:
+        lookup = run_lookups.get(idx)
+        if lookup is None:
+            lookup = _build_run_interval_lookup(runs[idx])
+            run_lookups[idx] = lookup
+        return lookup
+
+    def _runs_colocated(i: int, j: int) -> bool:
+        if len(runs[i]) <= len(runs[j]):
+            small_run = runs[i]
+            large_items, large_starts, large_prefix_max_end = _get_lookup(j)
+        else:
+            small_run = runs[j]
+            large_items, large_starts, large_prefix_max_end = _get_lookup(i)
+        for a in small_run:
+            pos = bisect.bisect_left(large_starts, a.end) - 1
+            while pos >= 0 and large_prefix_max_end[pos] > a.start:
+                b = large_items[pos]
+                if b.end > a.start and _items_colocated(a, b, width_cache):
+                    return True
+                pos -= 1
+        return False
+
+    for oi in range(n):
+        i = order[oi]
         start_i, end_i = spans[i]
-        for j in range(i + 1, n):
+        for oj in range(oi + 1, n):
+            j = order[oj]
             start_j, end_j = spans[j]
-            if start_i >= end_j or start_j >= end_i:
+            if start_j >= end_i:
+                break
+            if start_i >= end_j:
                 continue
             ri, rj = find(i), find(j)
-            if ri != rj and any(_items_colocated(a, b) for a in runs[i] for b in runs[j]):
+            if ri != rj and _runs_colocated(i, j):
                 parent[rj] = ri
 
     components: Dict[int, List[_Item]] = {}
@@ -404,6 +579,9 @@ def _collides(
     lines: List[str],
     frame_w: float,
     exclude: Optional[Set[_Item]] = None,
+    *,
+    item_index: Optional[_ItemIntervalIndex] = None,
+    width_cache: Optional[_WidthCache] = None,
 ) -> bool:
     """Would ``n_lines`` lines of ``it`` land on another sign visible at the same time?"""
     if n_lines <= it.lines:
@@ -417,8 +595,10 @@ def _collides(
         grown_strips.append((old_bot, new_bot))
     if not grown_strips:
         return False
-    width = max(text_width(l, it.fs, it.bold) for l in lines) * it.fscx / 100.0
+    width = max(_cached_text_width(l, it.fs, it.bold, width_cache) for l in lines) * it.fscx / 100.0
     x0, x1 = _hspan(it, width)
+    if item_index is not None:
+        return item_index.collides(it, grown_strips, x0, x1, exclude=exclude)
     for other in items:
         if other is it or (exclude and other in exclude) or other.start >= it.end or other.end <= it.start:
             continue
@@ -426,7 +606,7 @@ def _collides(
         # only the newly occupied strip(s) matter
         if not any(o_bot > grew_top and o_top < grew_bot for grew_top, grew_bot in grown_strips):
             continue
-        ox0, ox1 = _hspan(other, _widest(other))
+        ox0, ox1 = _hspan(other, _widest(other, width_cache))
         if ox1 > x0 and ox0 < x1:
             return True
     return False

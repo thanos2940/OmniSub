@@ -187,7 +187,9 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         await tick(0);
         expect(api.getQueue).toHaveBeenCalledTimes(1);
         expect(api.getQueue.mock.calls[0][3]).toBeNull();
-        expect(result.current.queueData).toBe(payload1);
+        expect(result.current.queueData).toEqual(payload1);
+        const queueDataAfterFirst = result.current.queueData;
+        const firstQ1Ref = result.current.queueData.items[0];
         expect(result.current.loading).toBe(false);
 
         const rendersBefore304 = renderCount;
@@ -195,12 +197,13 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         expect(api.getQueue).toHaveBeenCalledTimes(2);
         expect(api.getQueue.mock.calls[1][3]).toBe('W/"q-1"');
         expect(renderCount).toBe(rendersBefore304);
-        expect(result.current.queueData).toBe(payload1);
+        expect(result.current.queueData).toBe(queueDataAfterFirst);
 
         await tick(10000);
         expect(api.getQueue).toHaveBeenCalledTimes(3);
         expect(api.getQueue.mock.calls[2][3]).toBe('W/"q-1"');
-        expect(result.current.queueData).toBe(payload2);
+        expect(result.current.queueData).toEqual(payload2);
+        expect(result.current.queueData.items[0]).toBe(firstQ1Ref);
     });
 
     it('useRunnerStatus forwards ETag, skips setState on 304, and clears ETag on quota or server restart', async () => {
@@ -222,7 +225,7 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         const wrapper = ({ children }) => <JobProvider>{children}</JobProvider>;
         const { result } = renderHook(() => {
             renderCount += 1;
-            return useRunnerStatus({ intervalMs: 3000, withLog: true });
+            return useRunnerStatus({ intervalMs: 3000, withLog: true, showLog: true });
         }, { wrapper });
 
         await tick(0);
@@ -260,6 +263,61 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         expect(api.getAgentRunner.mock.calls[4][0]).toBe(0);
         expect(api.getAgentRunner.mock.calls[4][3]).toBeNull();
         expect(result.current.log).toEqual([{ seq: 1, text: 'fresh' }]);
+    });
+
+    it('useRunnerStatus polls nothing and skips info log events while the log is closed, and catches up when it opens', async () => {
+        const runner = { status: 'running', running: true, paused: false, message: '', lanes: [], config: {} };
+        let snap = emptySnapshot({ runner });
+        api.getActivity.mockImplementation(async () => ({ status: 200, headers: {}, data: snap }));
+        let lines = [{ seq: 1, level: 'info', text: 'started' }];
+        api.getAgentRunner.mockImplementation(async (since) => ({
+            status: 200,
+            headers: { etag: `W/"${lines.length}"` },
+            data: { ...runner, session: { episodes: 7 }, log: lines.filter(l => l.seq > since), log_seq: lines.length },
+        }));
+        const logEvent = (level) => {
+            lines = [...lines, { seq: lines.length + 1, level, text: level }];
+            act(() => { window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type: 'agent_runner_log', level } })); });
+        };
+        const wrapper = ({ children }) => <JobProvider>{children}</JobProvider>;
+        const { result, rerender } = renderHook(
+            ({ showLog }) => useRunnerStatus({ withLog: true, showLog }),
+            { wrapper, initialProps: { showLog: false } },
+        );
+        await tick(0);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(1);
+
+        for (let i = 0; i < 12; i += 1) {
+            logEvent('info');
+            await tick(5000);
+        }
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(1);
+
+        // The activity snapshot keeps the runner current meanwhile; what only the runner's own answer has stays.
+        snap = emptySnapshot({ runner: { ...runner, lanes: [{ lane: 1, task: 't1' }] } });
+        await tick(5000);
+        expect(result.current.info.lanes).toEqual([{ lane: 1, task: 't1' }]);
+        expect(result.current.info.session).toEqual({ episodes: 7 });
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(1);
+
+        // An error, a recovery and a quota pause (warn) change what the closed panel shows.
+        for (const [i, level] of ['error', 'ok', 'warn'].entries()) {
+            logEvent(level);
+            await tick(1100);
+            expect(api.getAgentRunner).toHaveBeenCalledTimes(2 + i);
+            expect(result.current.log.at(-1).level).toBe(level);
+        }
+
+        logEvent('info');
+        await tick(1100);
+        api.getAgentRunner.mockClear();
+        rerender({ showLog: true });
+        await tick(0);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(1);
+        expect(api.getAgentRunner.mock.calls[0][0]).toBe(lines.length - 1);
+        expect(result.current.log).toHaveLength(lines.length);
+        await tick(9000);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(4);
     });
 
     it('TopBar stores ETag for review count, forwards it, and skips state update on 304', async () => {

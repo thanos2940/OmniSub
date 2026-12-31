@@ -127,6 +127,18 @@ def _parse_json_candidate(span: str) -> Tuple[bool, Any]:
         return False, None
 
 
+def iter_parsed_json_spans(text: str) -> Iterator[Any]:
+    """Yield every parseable JSON object/array in *text*, left to right (trailing commas tolerated).
+
+    For callers that know the shape they want: a response may hold other brackets ("lines [0, 1, 2]",
+    ``{an8}``) before the payload, where ``loads_tolerant`` would return the first span of any type.
+    """
+    for span in _iter_balanced_json_spans(_strip_markdown_fences(text or "")):
+        ok, parsed = _parse_json_candidate(span)
+        if ok:
+            yield parsed
+
+
 def extract_json_text(text: str) -> str:
     """Return the most likely JSON substring from a model response.
 
@@ -298,6 +310,64 @@ def parse_glossary_from_text(text: str) -> dict:
     return {"terms": []}
 
 
+def attach_local_quotes(
+    terms: List[Dict[str, Any]],
+    source_lines: Optional[List[str]],
+    field: str = "context_quote",
+    max_len: int = 200,
+) -> List[Dict[str, Any]]:
+    """Populate missing context quotes/snippets locally by matching each term against source_lines.
+
+    Matches case-insensitively (preferring a whole-word boundary match and falling back
+    to a substring match). Existing non-empty values for ``field`` are preserved.
+    """
+    if not terms or not source_lines:
+        return terms
+
+    cleaned_lines: List[Tuple[str, str]] = []
+    for line in source_lines:
+        if isinstance(line, str):
+            normalized = " ".join(line.split())
+            if normalized:
+                cleaned_lines.append((normalized, normalized.lower()))
+
+    if not cleaned_lines:
+        return terms
+
+    for item in terms:
+        if not isinstance(item, dict):
+            continue
+        existing = item.get(field)
+        if isinstance(existing, str) and existing.strip():
+            continue
+
+        term_str = str(item.get("term") or item.get("source") or "").strip()
+        if not term_str:
+            continue
+
+        term_lower = term_str.lower()
+        boundary_re = re.compile(r'(?<!\w)' + re.escape(term_lower) + r'(?!\w)')
+
+        matched_line: Optional[str] = None
+        substring_fallback: Optional[str] = None
+        for orig_line, lower_line in cleaned_lines:
+            if term_lower not in lower_line:
+                continue
+            if boundary_re.search(lower_line):
+                matched_line = orig_line
+                break
+            if substring_fallback is None:
+                substring_fallback = orig_line
+
+        chosen = matched_line or substring_fallback
+        if chosen:
+            if max_len > 0 and len(chosen) > max_len:
+                chosen = chosen[: max_len - 1].rstrip() + "…"
+            item[field] = chosen
+
+    return terms
+
+
 def _lookup_source_line(source_lines: Optional[Any], idx: int) -> Optional[str]:
     """Resolve a 1-based line index against an optional sequence or mapping of source lines."""
     if not source_lines:
@@ -318,6 +388,11 @@ def _lookup_source_line(source_lines: Optional[Any], idx: int) -> Optional[str]:
     return text_val if text_val else None
 
 
+def _without_blank_entries(entries: List[Dict]) -> List[Dict]:
+    """Entries whose text survived sanitization, as the structured parser keeps them."""
+    return [entry for entry in entries if (entry["text"] or "").strip()]
+
+
 def parse_translations_from_text(
     text: str,
     expected_count: int = 0,
@@ -331,6 +406,8 @@ def parse_translations_from_text(
     1. Pipe-delimited: ``1| translated text``  (primary format)
     2. XML tags: ``<line index="1">Text</line>``  (legacy / fallback)
     3. Colon/dot numbered: ``1: text`` or ``1. text``  (last resort)
+
+    A line whose text is blank after sanitization is left out, so callers see it as missing.
 
     Returns: List of {"index": int, "text": str}
     """
@@ -376,7 +453,7 @@ def parse_translations_from_text(
                 target_lang=target_lang,
                 target_lang_code=target_lang_code,
             )
-        return results
+        return _without_blank_entries(results)
 
     from utils.text_normalize import sanitize_translation_text
 
@@ -397,7 +474,7 @@ def parse_translations_from_text(
                     target_lang_code=target_lang_code,
                 ),
             })
-        return results
+        return _without_blank_entries(results)
 
     # 3. Colon/dot numbered list: N: text or N. text  (last resort)
     current_idx = None
@@ -430,4 +507,4 @@ def parse_translations_from_text(
             target_lang_code=target_lang_code,
         )
 
-    return results
+    return _without_blank_entries(results)

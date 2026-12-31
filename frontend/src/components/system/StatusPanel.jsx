@@ -190,7 +190,7 @@ export default function StatusPanel() {
                         <span className="font-mono">{status.data_dir}</span>
                         {disk.free_bytes != null && (
                             <div className="mt-2 max-w-sm">
-                                <ProgressBar value={diskUsedPct ?? 0} tone={disk.free_bytes < 2 * 1024 ** 3 ? 'danger' : 'accent'} />
+                                <ProgressBar value={diskUsedPct ?? 0} tone={disk.free_bytes < 2 * 1024 ** 3 ? 'danger' : 'accent'} label="Disk space used" />
                                 <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">{formatBytes(disk.free_bytes)} free of {formatBytes(disk.total_bytes)}</div>
                             </div>
                         )}

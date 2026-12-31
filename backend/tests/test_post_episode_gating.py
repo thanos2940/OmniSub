@@ -211,10 +211,11 @@ async def test_whole_mode_fallback_to_scenes_runs_consistency_ledger(tmp_path, m
     assert ok is True
     consistency_calls = [c for c in fake_llm.calls if c["role"] == "consistency"]
     assert len(consistency_calls) == 1
-    assert 'Term: "train"' in consistency_calls[0]["prompt"]
-    assert 'Term: "hospital"' in consistency_calls[0]["prompt"]
-    assert 'Term: "doctor"' in consistency_calls[0]["prompt"]
-    assert 'Term: "hashira"' not in consistency_calls[0]["prompt"]
+    terms_section = consistency_calls[0]["prompt"].split("Terms:\n", 1)[1]
+    assert '"train": [' in terms_section
+    assert '"hospital": [' in terms_section
+    assert '"doctor": [' in terms_section
+    assert '"hashira": [' not in terms_section
 
     meta = storage.load_episode_metadata("TP", "Movie")
     assert meta["qc_stages"]["consistency_ledger"] == "ok (0 drift)"
@@ -368,8 +369,9 @@ async def test_multi_chunk_scene_run_reconciles_non_glossary_drift_and_excludes_
     consistency_calls = [c for c in fake_llm.calls if c["role"] == "consistency"]
     assert len(consistency_calls) == 1
     # Verified glossary term "hashira" must be excluded from the ledger prompt; "citadel" must be audited.
-    assert 'Term: "citadel"' in consistency_calls[0]["prompt"]
-    assert 'Term: "hashira"' not in consistency_calls[0]["prompt"]
+    terms_section = consistency_calls[0]["prompt"].split("Terms:\n", 1)[1]
+    assert '"citadel": [' in terms_section
+    assert '"hashira": [' not in terms_section
     assert "Output JSON format:" not in consistency_calls[0]["prompt"]
     retranslate_spy.assert_awaited_once()
 
@@ -416,7 +418,8 @@ async def test_strict_audit_flag_audits_glossary_terms_in_whole_episode_mode(tmp
 
     assert ok is True
     assert [c["role"] for c in fake_llm.calls] == ["translation", "consistency"]
-    assert 'Term: "hashira"' in fake_llm.calls[1]["prompt"]
+    terms_section = fake_llm.calls[1]["prompt"].split("Terms:\n", 1)[1]
+    assert '"hashira": [' in terms_section
     meta = storage.load_episode_metadata("TP", "Movie")
     assert meta["qc_stages"]["consistency_ledger"] == "ok (0 drift)"
     assert meta["qc_stages"]["episode_summary"] == "skipped (single-episode project)"

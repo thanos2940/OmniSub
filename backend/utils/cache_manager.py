@@ -26,9 +26,11 @@ import logging
 import os
 import threading
 import weakref
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Set, Tuple
 
 from google import genai
 from google.genai import types as genai_types
@@ -126,8 +128,6 @@ _TRANSIENT_ERROR_MARKERS = (
     "connection",
 )
 
-_client_lock = threading.Lock()
-_client_cache: Dict[Tuple[str, Any], Any] = {}
 _unsupported_models_lock = threading.Lock()
 _unsupported_cache_models: Set[str] = set()
 _alias_version_lock = threading.Lock()
@@ -297,8 +297,11 @@ def is_model_cache_supported(model_name: Optional[str]) -> bool:
         return False
     if not key.startswith("gemini-"):
         return False
+    resolved_key = get_cached_model_alias_version(key) if key.endswith("-latest") else None
     with _unsupported_models_lock:
         if key in _unsupported_cache_models:
+            return False
+        if resolved_key and resolved_key in _unsupported_cache_models:
             return False
     return True
 
@@ -355,6 +358,12 @@ def record_model_alias_version(alias: Optional[str], model_version: Optional[str
         return
     with _alias_version_lock:
         _alias_version_map[alias_key] = version_key
+    with _unsupported_models_lock:
+        _unsupported_cache_models.discard(alias_key)
+    with _disablement_warnings_lock:
+        stale_warnings = [entry for entry in _emitted_disablement_warnings if entry[0] == alias_key]
+        for entry in stale_warnings:
+            _emitted_disablement_warnings.discard(entry)
 
 
 def get_cached_model_alias_version(model_name: Optional[str]) -> Optional[str]:
@@ -561,6 +570,110 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     )
 
 
+_pinned_cache_names_lock = threading.Lock()
+_pinned_cache_names: Counter[str] = Counter()
+_deferred_orphan_deletes: Set[str] = set()
+
+
+def is_cache_pinned(cache_name: Optional[str]) -> bool:
+    """Return True if ``cache_name`` is currently pinned by an active in-flight consumer."""
+    if not isinstance(cache_name, str) or not cache_name.strip():
+        return False
+    with _pinned_cache_names_lock:
+        return _pinned_cache_names.get(cache_name.strip(), 0) > 0
+
+
+def _defer_if_pinned(cache_name: Optional[str]) -> bool:
+    """If ``cache_name`` is currently pinned, record it for deferred deletion on unpin and return True."""
+    if not isinstance(cache_name, str) or not cache_name.strip():
+        return False
+    cleaned = cache_name.strip()
+    with _pinned_cache_names_lock:
+        if _pinned_cache_names.get(cleaned, 0) > 0:
+            _deferred_orphan_deletes.add(cleaned)
+            return True
+    return False
+
+
+def _filter_unpinned_cache_names(cache_names: Sequence[str]) -> List[str]:
+    """Return deduped unpinned cache names; defer any currently pinned names until unpin."""
+    unique_names = _dedupe_cache_names(cache_names)
+    if not unique_names:
+        return []
+    unpinned: List[str] = []
+    with _pinned_cache_names_lock:
+        for name in unique_names:
+            if _pinned_cache_names.get(name, 0) > 0:
+                _deferred_orphan_deletes.add(name)
+            else:
+                unpinned.append(name)
+    return unpinned
+
+
+def _dispatch_unpinned_deletes(cache_names: Sequence[str]) -> None:
+    """Delete newly unpinned deferred orphans (async task when on a running loop, sync otherwise)."""
+    unique_names = _dedupe_cache_names(cache_names)
+    if not unique_names:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _delete_orphaned_remote_caches(unique_names)
+        return
+    active_tasks = _get_background_delete_tasks()
+    for name in unique_names:
+        task = loop.create_task(
+            _delete_remote_cache_with_timeout(name, timeout=REMOTE_DELETE_TIMEOUT_SECONDS),
+            name=f"cache-delete:{name}",
+        )
+        active_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task, _bucket: Set[asyncio.Task] = active_tasks) -> None:
+            _bucket.discard(done_task)
+            _consume_future_exception(done_task)
+
+        task.add_done_callback(_on_done)
+
+
+@contextmanager
+def pin_cache_names(cache_names: Iterable[Optional[str]]) -> Generator[None, None, None]:
+    """Refcounted guard preventing remote deletion of active cache handles while in use.
+
+    Any evicted or overwritten remote cache whose deletion is deferred while pinned is
+    automatically cleaned up best-effort once the final pin on that handle is released.
+    """
+    unique_names = _dedupe_cache_names([n for n in cache_names if isinstance(n, str)])
+    if not unique_names:
+        yield
+        return
+    with _pinned_cache_names_lock:
+        for name in unique_names:
+            _pinned_cache_names[name] += 1
+    try:
+        yield
+    finally:
+        released_orphans: List[str] = []
+        with _pinned_cache_names_lock:
+            for name in unique_names:
+                remaining = _pinned_cache_names.get(name, 0) - 1
+                if remaining <= 0:
+                    _pinned_cache_names.pop(name, None)
+                    if name in _deferred_orphan_deletes:
+                        _deferred_orphan_deletes.discard(name)
+                        released_orphans.append(name)
+                else:
+                    _pinned_cache_names[name] = remaining
+        if released_orphans:
+            _dispatch_unpinned_deletes(released_orphans)
+
+
+def clear_pinned_cache_names() -> None:
+    """Clear pinned cache handles and deferred orphan deletes (intended for tests)."""
+    with _pinned_cache_names_lock:
+        _pinned_cache_names.clear()
+        _deferred_orphan_deletes.clear()
+
+
 def _delete_remote_cache(cache_name: str) -> None:
     """Best-effort delete of a single remote Gemini cached content handle.
 
@@ -569,6 +682,9 @@ def _delete_remote_cache(cache_name: str) -> None:
     report backoff and latch daily exhaustion.
     """
     if not cache_name:
+        return
+    if _defer_if_pinned(cache_name):
+        logger.debug(f"Deferring delete of pinned cache: {cache_name}")
         return
     try:
         client = _get_client()
@@ -625,23 +741,25 @@ def _evict_lru_slots(
 
 
 def _get_client(api_key: Optional[str] = None) -> genai.Client:
-    """Return a cached thread-safe genai.Client keyed by sha256 of api_key."""
+    """Return a shared thread-safe genai.Client keyed by sha256 of api_key."""
+    from utils.gemini_clients import shared_client
+
     effective_key = api_key or os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
     key_hash = hashlib.sha256(effective_key.encode("utf-8")).hexdigest()
-    # Key by (sha256(api_key), genai.Client) so monkeypatched test clients never collide.
-    cache_key = (key_hash, genai.Client)
-    with _client_lock:
-        client = _client_cache.get(cache_key)
-        if client is None:
-            client = genai.Client(api_key=effective_key) if effective_key else genai.Client()
-            _client_cache[cache_key] = client
-        return client
+    # Key by ("genai", sha256(api_key), genai.Client) so monkeypatched test clients never collide.
+    return shared_client(
+        lambda: genai.Client(api_key=effective_key) if effective_key else genai.Client(),
+        "genai",
+        key_hash,
+        genai.Client,
+    )
 
 
 def clear_client_cache() -> None:
     """Clear the cached genai.Client instances (for tests)."""
-    with _client_lock:
-        _client_cache.clear()
+    from utils.gemini_clients import clear_shared_clients
+
+    clear_shared_clients()
 
 
 def glossary_term_sort_key(term: Dict[str, Any]) -> Tuple[str, str, str]:
@@ -653,6 +771,11 @@ def glossary_term_sort_key(term: Dict[str, Any]) -> Tuple[str, str, str]:
     )
 
 
+_GLOSSARY_PROVENANCE_KEYS = frozenset(
+    {"inherited", "is_override", "upstream_modified", "inherited_from", "parent_term"}
+)
+
+
 def compute_fingerprint(
     glossary: Dict,
     context_guide: str,
@@ -661,6 +784,8 @@ def compute_fingerprint(
     structured: Optional[bool] = None,
     japanese_work: Optional[bool] = None,
     system_instruction: Optional[str] = None,
+    formality_preference: str = "",
+    custom_instructions: str = "",
 ) -> str:
     """
     Compute a deterministic hash of glossary + context guide (+ optional model/language/structured/japanese_work/system_instruction).
@@ -669,9 +794,18 @@ def compute_fingerprint(
     Changes to glossary terms, context guide text, model, target language,
     structured mode, Japanese work origin, or system_instruction text will produce a different fingerprint.
     """
+    # Strip resolution-only provenance keys before sorting and hashing so raw
+    # and resolved metadata for equivalent semantic glossaries hash identically.
+    raw_terms = (glossary.get("terms") or []) if isinstance(glossary, dict) else []
+    canonical_terms = [
+        {k: v for k, v in term.items() if k not in _GLOSSARY_PROVENANCE_KEYS}
+        if isinstance(term, dict)
+        else term
+        for term in raw_terms
+    ]
     # Sort terms by (term, sense, translation) for deterministic ordering matching rendered rows
     terms = sorted(
-        glossary.get("terms") or [],
+        canonical_terms,
         key=glossary_term_sort_key,
     )
     data = {"terms": terms, "context_guide": context_guide}
@@ -683,6 +817,11 @@ def compute_fingerprint(
         data["structured"] = bool(structured)
     if japanese_work:
         data["japanese_work"] = True
+    # Only when set, so projects without either keep the fingerprints of their existing caches.
+    if formality_preference and formality_preference != "auto":
+        data["formality_preference"] = formality_preference
+    if custom_instructions:
+        data["custom_instructions"] = custom_instructions
     if system_instruction:
         data["system_instruction_sha256"] = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()
     payload = json.dumps(data, sort_keys=True)
@@ -767,7 +906,7 @@ async def _schedule_remote_cache_deletes(
     returning while slow RPCs continue in the background without blocking the caller or
     stalling the event loop.
     """
-    unique_names = _dedupe_cache_names(cache_names)
+    unique_names = _filter_unpinned_cache_names(cache_names)
     if not unique_names:
         return []
 
@@ -1036,33 +1175,31 @@ def _slot_is_newer_or_equal(incoming: Any, existing: Any) -> bool:
     return in_ts >= ex_ts
 
 
-def persist_cache_metadata(
+def _merge_and_save_cache_metadata(
     project_name: str,
     cache_metadata: Dict,
     *,
     slot_key: Optional[str] = None,
     max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
-) -> Optional[Dict]:
+) -> Tuple[Optional[Dict], List[str]]:
     """
-    Atomically merge context_cache_* keys into fresh disk metadata under the
-    project lock so concurrent glossary/context edits and sibling cache slots
-    are never overwritten.
+    Merge context_cache_* keys into fresh disk metadata under the project lock,
+    returning ``(merged_metadata, orphaned_remote_cache_names)``.
 
-    When ``slot_key`` is provided, only that slot entry is merged into disk's
-    ``context_cache_slots`` map; otherwise each incoming slot key is merged
-    individually. LRU eviction enforces ``max_slots`` (default ``DEFAULT_MAX_CACHE_SLOTS``).
+    Does NOT perform any remote Gemini delete RPCs while holding the project lock.
     """
     if not project_name or not isinstance(cache_metadata, dict):
-        return None
+        return None, []
 
     from utils import storage
 
     with storage.get_project_lock(project_name):
         fresh = storage.load_project_metadata(project_name)
         if not fresh:
-            return None
+            return None, []
         merged = dict(fresh)
         changed = False
+        candidate_orphans: List[str] = []
 
         prev_slot_name: Optional[str] = None
         prev_slot_fp: Optional[str] = None
@@ -1077,13 +1214,22 @@ def persist_cache_metadata(
                     prev_slot_name = prev_slot.get("name")
                     prev_slot_fp = prev_slot.get("fingerprint")
                 if slot_key in incoming_slots:
-                    disk_slots[slot_key] = copy.deepcopy(incoming_slots[slot_key])
-                _evict_lru_slots(disk_slots, active_key=slot_key, max_slots=max_slots)
+                    incoming_slot = incoming_slots[slot_key]
+                    incoming_slot_name = incoming_slot.get("name") if isinstance(incoming_slot, dict) else None
+                    if prev_slot_name and prev_slot_name != incoming_slot_name:
+                        candidate_orphans.append(prev_slot_name)
+                    disk_slots[slot_key] = copy.deepcopy(incoming_slot)
+                candidate_orphans.extend(_evict_lru_slots(disk_slots, active_key=slot_key, max_slots=max_slots))
             else:
                 active_key = ""
                 newest_ts: Optional[datetime] = None
                 for key, slot_val in incoming_slots.items():
                     if key not in disk_slots or _slot_is_newer_or_equal(slot_val, disk_slots[key]):
+                        prev_entry = disk_slots.get(key)
+                        prev_name = prev_entry.get("name") if isinstance(prev_entry, dict) else None
+                        new_name = slot_val.get("name") if isinstance(slot_val, dict) else None
+                        if prev_name and prev_name != new_name:
+                            candidate_orphans.append(prev_name)
                         disk_slots[key] = copy.deepcopy(slot_val)
                     ts = _parse_utc_datetime(slot_val.get("last_used")) if isinstance(slot_val, dict) else None
                     if ts is not None and (newest_ts is None or ts >= newest_ts):
@@ -1091,7 +1237,7 @@ def persist_cache_metadata(
                         active_key = key
                     elif not active_key:
                         active_key = key
-                _evict_lru_slots(disk_slots, active_key=active_key, max_slots=max_slots)
+                candidate_orphans.extend(_evict_lru_slots(disk_slots, active_key=active_key, max_slots=max_slots))
 
             if merged.get("context_cache_slots") != disk_slots:
                 merged["context_cache_slots"] = disk_slots
@@ -1119,7 +1265,60 @@ def persist_cache_metadata(
 
         if changed:
             storage.save_project_metadata(project_name, merged)
-        return merged
+
+        surviving_names: Set[str] = set()
+        final_slots = merged.get("context_cache_slots")
+        if isinstance(final_slots, dict):
+            for slot in final_slots.values():
+                if isinstance(slot, dict) and slot.get("name"):
+                    surviving_names.add(slot["name"])
+        legacy_name = merged.get("context_cache_name")
+        if legacy_name:
+            surviving_names.add(legacy_name)
+
+        orphaned_names = [
+            name for name in _dedupe_cache_names(candidate_orphans)
+            if name not in surviving_names
+        ]
+        return merged, orphaned_names
+
+
+def _delete_orphaned_remote_caches(cache_names: Sequence[str]) -> None:
+    """Best-effort sync delete of orphaned remote caches; swallows all errors (including rate limits)."""
+    for name in _filter_unpinned_cache_names(cache_names):
+        try:
+            _delete_remote_cache(name)
+        except Exception as e:
+            logger.debug(f"Could not delete orphaned cache '{name}': {e}")
+
+
+def persist_cache_metadata(
+    project_name: str,
+    cache_metadata: Dict,
+    *,
+    slot_key: Optional[str] = None,
+    max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
+) -> Optional[Dict]:
+    """
+    Atomically merge context_cache_* keys into fresh disk metadata under the
+    project lock so concurrent glossary/context edits and sibling cache slots
+    are never overwritten.
+
+    When ``slot_key`` is provided, only that slot entry is merged into disk's
+    ``context_cache_slots`` map; otherwise each incoming slot key is merged
+    individually. LRU eviction enforces ``max_slots`` (default ``DEFAULT_MAX_CACHE_SLOTS``).
+    Any evicted or overwritten remote cache handles are deleted best-effort after
+    releasing the project lock.
+    """
+    merged, orphaned_names = _merge_and_save_cache_metadata(
+        project_name,
+        cache_metadata,
+        slot_key=slot_key,
+        max_slots=max_slots,
+    )
+    if orphaned_names:
+        _delete_orphaned_remote_caches(orphaned_names)
+    return merged
 
 
 async def persist_cache_metadata_async(
@@ -1131,16 +1330,20 @@ async def persist_cache_metadata_async(
 ) -> Optional[Dict]:
     """
     Async wrapper around persist_cache_metadata that offloads the project lock
-    and disk I/O to a worker thread so the asyncio event loop is never blocked.
+    and disk I/O to a worker thread so the asyncio event loop is never blocked,
+    then schedules best-effort background deletion of evicted/overwritten remote caches.
     """
     cache_snapshot = copy.deepcopy(cache_metadata) if isinstance(cache_metadata, dict) else cache_metadata
-    return await asyncio.to_thread(
-        persist_cache_metadata,
+    merged, orphaned_names = await asyncio.to_thread(
+        _merge_and_save_cache_metadata,
         project_name,
         cache_snapshot,
         slot_key=slot_key,
         max_slots=max_slots,
     )
+    if orphaned_names:
+        await _schedule_remote_cache_deletes(orphaned_names)
+    return merged
 
 
 def _touch_slot(slots: Dict[str, Dict[str, Any]], slot_key: str, slot: Dict[str, Any], now_iso: str) -> None:
@@ -1176,6 +1379,7 @@ def get_active_cache_name(
     """Return an existing, fingerprint-matching, non-expiring cache handle from metadata without creating one."""
     if not isinstance(metadata, dict):
         return None
+    from utils.translation_rules import resolve_style_preferences
     from utils.work_origin import is_japanese_work
     glossary = metadata.get("glossary", {"terms": []})
     context_guide = metadata.get("context_guide", "")
@@ -1190,6 +1394,7 @@ def get_active_cache_name(
         structured=structured,
         japanese_work=is_japanese_work(metadata) if japanese_work is None else japanese_work,
         system_instruction=system_instruction,
+        **resolve_style_preferences(metadata),
     )
     family = _normalize_prompt_family(prompt_family)
     slot_key = _make_slot_key(model_name, effective_target_language, structured, prompt_family=family)
@@ -1288,6 +1493,7 @@ def _cache_steps(
         logger.debug(f"Skipping context cache for unsupported model '{model_name}'")
         return None, metadata
 
+    from utils.translation_rules import resolve_style_preferences
     from utils.work_origin import is_japanese_work
 
     glossary = metadata.get("glossary", {"terms": []})
@@ -1306,6 +1512,7 @@ def _cache_steps(
         structured=structured,
         japanese_work=effective_japanese_work,
         system_instruction=system_instruction,
+        **resolve_style_preferences(metadata),
     )
 
     effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
@@ -1424,19 +1631,31 @@ def _cache_steps(
 
     # 2. Check negative-cache state BEFORE acquiring a rate-limiter slot
     if slot and slot.get("failed_fingerprint") == current_fingerprint:
-        if slot.get("non_retryable"):
-            _touch_slot(slots, slot_key, slot, now_iso)
-            _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
-            logger.debug(f"Skipping cache creation for slot '{slot_key}': non-retryable failure cached")
-            return None, metadata
-        retry_after_dt = _parse_utc_datetime(slot.get("retry_after"))
-        if retry_after_dt is not None and retry_after_dt > now:
-            _touch_slot(slots, slot_key, slot, now_iso)
-            _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
-            logger.debug(
-                f"Skipping cache creation for slot '{slot_key}': cooldown active until {slot.get('retry_after')}"
-            )
-            return None, metadata
+        bypass_stale_alias_lockout = False
+        if slot.get("non_retryable") and is_unversioned_model_alias(model_name):
+            resolved_version = get_cached_model_alias_version(model_name)
+            failed_model = _normalize_model_key(slot.get("failed_model"))
+            if resolved_version and resolved_version != failed_model:
+                bypass_stale_alias_lockout = True
+                logger.debug(
+                    f"Bypassing stale non-retryable cache lockout for slot '{slot_key}': "
+                    f"alias '{model_name}' resolved to '{resolved_version}' "
+                    f"(previously failed on '{failed_model or 'unresolved'}')"
+                )
+        if not bypass_stale_alias_lockout:
+            if slot.get("non_retryable"):
+                _touch_slot(slots, slot_key, slot, now_iso)
+                _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
+                logger.debug(f"Skipping cache creation for slot '{slot_key}': non-retryable failure cached")
+                return None, metadata
+            retry_after_dt = _parse_utc_datetime(slot.get("retry_after"))
+            if retry_after_dt is not None and retry_after_dt > now:
+                _touch_slot(slots, slot_key, slot, now_iso)
+                _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
+                logger.debug(
+                    f"Skipping cache creation for slot '{slot_key}': cooldown active until {slot.get('retry_after')}"
+                )
+                return None, metadata
 
     # 2b. Pre-flight token-size gate before creating a cache
     if system_instruction is not None:
@@ -1508,6 +1727,8 @@ def _cache_steps(
     from utils.rate_limiter import DailyLimitExhausted
     try:
         cache = yield ("create", None)
+        if cache is None:
+            return None, metadata
 
         resolved_model = get_cached_model_alias_version(model_name) or model_name
         # Prefer concrete model returned by caches.create if available
@@ -1532,6 +1753,7 @@ def _cache_steps(
             "resolved_model": resolved_model,
             "last_used": datetime.now(timezone.utc).isoformat(),
             "failed_fingerprint": None,
+            "failed_model": None,
             "retry_after": None,
             "non_retryable": False,
             "last_error": None,
@@ -1552,12 +1774,14 @@ def _cache_steps(
     except Exception as e:
         token_too_small = _is_token_too_small_cache_error(e)
         model_unsupported = (not token_too_small) and _is_model_unsupported_cache_error(e)
+        resolved_failed_model = get_cached_model_alias_version(model_name) or model_name
+        failed_model_key = _normalize_model_key(resolved_failed_model) or resolved_failed_model
         if model_unsupported:
-            mark_model_cache_unsupported(model_name)
+            mark_model_cache_unsupported(resolved_failed_model)
         non_retryable = token_too_small or model_unsupported or _is_non_retryable_cache_error(e)
         if model_unsupported or non_retryable:
             _log_cache_disablement_warning(
-                model_name,
+                resolved_failed_model,
                 slot_key,
                 current_fingerprint,
                 e,
@@ -1578,6 +1802,7 @@ def _cache_steps(
             "expiry": None,
             "last_used": fail_now.isoformat(),
             "failed_fingerprint": current_fingerprint,
+            "failed_model": failed_model_key,
             "retry_after": retry_after_iso,
             "non_retryable": non_retryable,
             "last_error": str(e)[:300],
@@ -1601,14 +1826,26 @@ def _create_remote_cache(
         if cached_version:
             effective_model = cached_version
         else:
+            resolved = None
             try:
                 resolved = _resolve_model_alias_remote(model_name)
-                if resolved:
-                    effective_model = resolved
             except Exception as resolve_err:
                 if _is_rate_limit_error(resolve_err):
                     raise
                 logger.debug(f"Could not resolve model alias '{model_name}': {resolve_err}")
+            if not resolved:
+                logger.debug(
+                    f"Deferring context cache creation for unresolved model alias '{model_name}' "
+                    f"until a concrete model_version is observed"
+                )
+                return None
+            effective_model = resolved
+        if not is_model_cache_supported(effective_model):
+            logger.debug(
+                f"Skipping context cache for alias '{model_name}': "
+                f"resolved model '{effective_model}' is unsupported"
+            )
+            return None
     client = _get_client()
     return client.caches.create(
         model=effective_model,
@@ -1720,6 +1957,9 @@ def get_or_create_cache(
                     limiter,
                 )
             elif op == "delete":
+                if _defer_if_pinned(arg):
+                    logger.debug(f"Deferring delete of pinned cache: {arg}")
+                    continue
                 try:
                     rate_limited_call_sync(lambda arg=arg: _delete_remote_cache(arg), limiter)
                 except DailyLimitExhausted:
@@ -1811,8 +2051,17 @@ async def get_or_create_cache_async(
 
     slot_lock = _get_slot_lock(effective_project, slot_key)
     async with slot_lock:
-        # Fast path: avoid worker-thread hop when metadata already holds a valid handle.
-        if effective_project and not _has_valid_in_memory_cache(
+        # Fast path: avoid worker-thread hop when metadata already holds a valid handle
+        # or when the instruction is unconditionally below the hard token floor.
+        below_hard_floor = False
+        if system_instruction is not None:
+            from utils.token_helper import estimate_tokens
+            _token_floor = get_min_cache_tokens(model_name) if min_tokens is None else max(0, int(min_tokens))
+            _estimated = estimate_tokens(system_instruction)
+            below_hard_floor = _estimated < (
+                _token_floor if min_tokens is not None else int(_token_floor * _BORDERLINE_FLOOR_RATIO)
+            )
+        if effective_project and not below_hard_floor and not _has_valid_in_memory_cache(
             metadata,
             model_name,
             target_language,
@@ -1891,6 +2140,9 @@ async def get_or_create_cache_async(
                         limiter,
                     )
                 elif op == "delete":
+                    if _defer_if_pinned(arg):
+                        logger.debug(f"Deferring delete of pinned cache: {arg}")
+                        continue
                     mutated_remote = True
                     try:
                         await rate_limited_call(
@@ -1902,12 +2154,17 @@ async def get_or_create_cache_async(
                     except Exception as del_err:
                         logger.debug(f"Could not delete cache '{arg}': {del_err}")
                 elif op == "create":
-                    mutated_remote = True
-                    reply = await rate_limited_call(
-                        lambda: asyncio.to_thread(
-                            _create_remote_cache, metadata, model_name, system_instruction, effective_ttl
-                        ),
-                        limiter,
-                    )
+                    try:
+                        reply = await rate_limited_call(
+                            lambda: asyncio.to_thread(
+                                _create_remote_cache, metadata, model_name, system_instruction, effective_ttl
+                            ),
+                            limiter,
+                        )
+                        if reply is not None:
+                            mutated_remote = True
+                    except Exception:
+                        mutated_remote = True
+                        raise
             except Exception as e:
                 error = e

@@ -189,5 +189,9 @@ def test_project_models_that_copied_the_default_follow_settings_again(agy_instal
     assert "apply_subtitle_edit_fixes" not in storage.load_project_metadata("Copied")["settings"]
     assert storage.load_project_metadata("Chosen")["settings"]["translation_model"] == "gemini-3-pro"
     storage.create_project("Fresh")
-    assert set(storage.load_project_metadata("Fresh")["settings"]) == {"inherit_glossary", "inherit_context",
-                                                                       "inherit_characters"}
+    assert set(storage.load_project_metadata("Fresh")["settings"]) == {
+        "inherit_glossary",
+        "inherit_context",
+        "inherit_characters",
+        "inherit_tm",
+    }
