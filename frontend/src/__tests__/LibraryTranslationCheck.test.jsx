@@ -23,6 +23,24 @@ vi.mock('../context/ToastContext', () => ({
 }));
 
 import { api } from '../api';
+const audit = vi.hoisted(() => ({ brokenGroups: 0, repairParts: 0 }));
+vi.mock('../utils/translationAudit', async (importOriginal) => {
+    const actual = await importOriginal();
+    return {
+        ...actual,
+        brokenGroups: (...args) => { audit.brokenGroups += 1; return actual.brokenGroups(...args); },
+        repairParts: (...args) => { audit.repairParts += 1; return actual.repairParts(...args); },
+    };
+});
+
+// Each project renders one of these two icons per render, on its toggle.
+const groupIcons = vi.hoisted(() => ({ renders: 0 }));
+vi.mock('lucide-react', async (importOriginal) => {
+    const actual = await importOriginal();
+    const counted = (Icon) => function CountedIcon(props) { groupIcons.renders += 1; return <Icon {...props} />; };
+    return { ...actual, ChevronDown: counted(actual.ChevronDown), ChevronRight: counted(actual.ChevronRight) };
+});
+
 import LibraryTranslationCheck from '../components/health/LibraryTranslationCheck';
 
 const tick = async (ms) => {
@@ -241,5 +259,88 @@ describe('LibraryTranslationCheck polling via usePoll and ETag 304', () => {
         // Once status is 'done', polling stops
         await tick(10000);
         expect(api.getLibraryAudit).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe('LibraryTranslationCheck result view', () => {
+    const libraryOf = (projects, episodes) => ({
+        ...doneState(),
+        result: {
+            totals: { projects, episodes_checked: projects * episodes },
+            projects: Array.from({ length: projects }, (_, p) => ({
+                project_name: `Show ${String(p + 1).padStart(3, '0')}`,
+                repaired_lines: p === 0 ? 3 : 0,
+                episodes: Array.from({ length: episodes }, (_e, e) => ({
+                    episode_name: `S01E${String(e + 1).padStart(2, '0')}`,
+                    dialogue: 2, signs: 1, broken: { mojibake: 1, mixed_script: 2 }, total_lines: 300, translated_lines: 297,
+                })),
+            })),
+        },
+    });
+
+    const show = async (state) => {
+        api.getLibraryAudit.mockReset();
+        api.getLibraryAudit.mockResolvedValue({ status: 200, headers: {}, data: state });
+        const view = render(<MemoryRouter><LibraryTranslationCheck /></MemoryRouter>);
+        await screen.findByText(/^Projects with issues/);
+        return view;
+    };
+
+    // By text: a query by role works out the name of each of 100 buttons.
+    const group = (name) => screen.getByText(name).closest('button');
+
+    it('toggling one of 100 projects renders that project only and scans nothing again', async () => {
+        audit.brokenGroups = 0;
+        await show(libraryOf(100, 20));
+        expect(audit.brokenGroups).toBe(2000);   // once per row
+        fireEvent.click(group('Show 001'));
+
+        audit.brokenGroups = 0;
+        audit.repairParts = 0;
+        groupIcons.renders = 0;
+        fireEvent.click(group('Show 002'));
+        expect(group('Show 002')).toHaveAttribute('aria-expanded', 'true');
+        expect(groupIcons.renders).toBe(1);
+        expect(audit).toEqual({ brokenGroups: 0, repairParts: 0 });
+
+        fireEvent.click(group('Show 002'));
+        expect(group('Show 002')).toHaveAttribute('aria-expanded', 'false');
+        expect(group('Show 001')).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('mounts only the rows in view of long episode lists, as list items that know their place', async () => {
+        const { container } = await show(libraryOf(5, 200));
+        fireEvent.click(screen.getByRole('button', { name: 'Expand all' }));
+        const lists = container.querySelectorAll('ul');
+        expect(lists).toHaveLength(5);
+        for (const list of lists) {
+            expect(list.children.length).toBeGreaterThan(5);
+            expect(list.children.length).toBeLessThan(30);
+        }
+        const first = lists[0].children[0];
+        expect(first).toHaveTextContent('S01E01');
+        expect(first).toHaveTextContent('3 untranslated');
+        expect(first).toHaveTextContent('1 garbled encoding');
+        expect(first).toHaveAttribute('aria-posinset', '1');
+        expect(first).toHaveAttribute('aria-setsize', '200');
+
+        const box = lists[0].parentElement;
+        box.scrollTop = 3300;
+        fireEvent.scroll(box);
+        expect(lists[0]).toHaveTextContent('S01E101');
+        expect(lists[0]).not.toHaveTextContent('S01E01 ');
+        expect(lists[0].children.length).toBeLessThan(30);
+    });
+
+    it('renders short lists whole, opens a single project at once and keeps its repair summary', async () => {
+        const { container } = await show(libraryOf(1, 10));
+        expect(group('Show 001')).toHaveAttribute('aria-expanded', 'true');
+        expect(container.querySelectorAll('ul > li')).toHaveLength(10);
+        expect(container.querySelector('li')).not.toHaveAttribute('aria-posinset');
+        expect(screen.getByText('Repaired 3 line(s)')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Repair garbled text' })).toBeInTheDocument();
+
+        fireEvent.click(group('Show 001'));
+        expect(group('Show 001')).toHaveAttribute('aria-expanded', 'false');
     });
 });

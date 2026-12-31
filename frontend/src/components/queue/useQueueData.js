@@ -2,31 +2,12 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../api';
 import { useWsConnected } from '../../context/JobContext';
 import { usePoll } from '../../hooks/usePoll';
+import { jsonEqual } from '../../utils/jsonEqual';
 import { isQueueStatus } from './queueStatus';
 
 // A runner claiming an episode (agent_task_claimed) turns its row from Waiting to Translating: show that at once.
 const QUEUE_EVENTS = ['queue_updated', 'agent_submission', 'sync_completed', 'agent_runner_submitted', 'agent_task_claimed'];
 const TERMINAL_JOB_STATUSES = ['completed', 'failed', 'cancelled'];
-
-const jsonEqual = (a, b) => {
-    if (Object.is(a, b)) return true;
-    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-    if (Array.isArray(a) || Array.isArray(b)) {
-        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-        for (let i = 0; i < a.length; i += 1) {
-            if (!jsonEqual(a[i], b[i])) return false;
-        }
-        return true;
-    }
-    const keysA = Object.keys(a);
-    const keysB = Object.keys(b);
-    if (keysA.length !== keysB.length) return false;
-    for (let i = 0; i < keysA.length; i += 1) {
-        const key = keysA[i];
-        if (!Object.prototype.hasOwnProperty.call(b, key) || !jsonEqual(a[key], b[key])) return false;
-    }
-    return true;
-};
 
 const reconcileQueueItems = (prevItems, nextItems) => {
     const incoming = Array.isArray(nextItems) ? nextItems : [];
@@ -119,21 +100,14 @@ export const useQueueData = ({ toast, activeJobs, hasActiveJobs: hasActiveJobsPr
     const isIdle = !hasActiveQueueItems && !hasActiveJobs;
 
     // The queue list: every 10 s while active or without WebSocket, slowed to a 60 s safety net when idle on a
-    // live WebSocket, paused while hidden or on autopilot, and refreshed at once when the server says it changed.
+    // live WebSocket, paused while hidden, and refreshed at once when the server says it changed. On the autopilot tab
+    // nothing shows it, so it is off; coming back to Queue or History enables it, which fetches at once.
     const { refresh } = usePoll(loadQueue, {
-        intervalMs: !isVisibleTab ? null : (wsConnected && isIdle ? 60000 : 10000),
+        intervalMs: wsConnected && isIdle ? 60000 : 10000,
+        enabled: isVisibleTab,
         refreshOn: QUEUE_EVENTS,
     });
     const fetchQueue = useCallback(() => refresh().catch(() => {}), [refresh]);
-
-    const prevVisibleTab = useRef(isVisibleTab);
-    useEffect(() => {
-        const wasVisible = prevVisibleTab.current;
-        prevVisibleTab.current = isVisibleTab;
-        if (!wasVisible && isVisibleTab) {
-            fetchQueue();
-        }
-    }, [isVisibleTab, fetchQueue]);
 
     useEffect(() => {
         isMounted.current = true;
@@ -161,9 +135,10 @@ export const useQueueData = ({ toast, activeJobs, hasActiveJobs: hasActiveJobsPr
         }
     }, [fetchQueue, toast]);
 
-    const handlePauseResume = useCallback(async () => {
+    // `shownPaused`: the state the pressed button showed. The queue's own copy is not kept fresh on the autopilot tab.
+    const handlePauseResume = useCallback(async (shownPaused) => {
         try {
-            if (queueData.paused) {
+            if (typeof shownPaused === 'boolean' ? shownPaused : queueData.paused) {
                 await api.resumeQueue();
                 if (toast?.success) toast.success('Translations resumed.');
             } else {
