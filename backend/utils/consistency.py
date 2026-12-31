@@ -18,8 +18,20 @@ from utils.token_helper import estimate_quarter_tokens, estimate_tokens
 from utils.translation_lookup import get_entry_translation
 
 
+def _ledger_terms_from_response(text: str) -> Optional[list]:
+    """The term list of the first JSON object that has one under ``t`` or ``terms``, else ``None``."""
+    from utils.llm_utils import iter_parsed_json_spans
+    for parsed in iter_parsed_json_spans(text):
+        if not isinstance(parsed, dict):
+            continue
+        for key in ("t", "terms"):
+            if isinstance(parsed.get(key), list):
+                return parsed[key]
+    return None
+
+
 def build_report(project_name: str, vocab: Optional[Set[str]] = None) -> Dict:
-    meta = storage.load_project_metadata(project_name) or {}
+    meta = storage.load_effective_project_metadata(project_name)
     raw_terms = (meta.get("glossary") or {}).get("terms", []) or []
     if not raw_terms:
         return {"terms": [], "count": 0}
@@ -782,7 +794,7 @@ async def build_intra_episode_ledger(
         else reconcile_prompt_token_budget
     )
 
-    proj_meta = project_meta if project_meta is not None else (storage.load_project_metadata(project_name) or {})
+    proj_meta = project_meta if project_meta is not None else storage.load_effective_project_metadata(project_name)
     glossary_terms = {
         t.get("term", "").strip().lower(): (t.get("translation") or "").strip()
         for t in (proj_meta.get("glossary") or {}).get("terms", []) or []
@@ -852,30 +864,11 @@ async def build_intra_episode_ledger(
             role="consistency",
         )
 
-        import json
         from utils.structured_output import strip_reasoning_blocks
-        clean_text = strip_reasoning_blocks(response_text)
-
-        clean_candidate = clean_text.strip()
-        if clean_candidate.startswith("```json"):
-            clean_candidate = clean_candidate[7:]
-        elif clean_candidate.startswith("```"):
-            clean_candidate = clean_candidate[3:]
-        if clean_candidate.endswith("```"):
-            clean_candidate = clean_candidate[:-3]
-        clean_candidate = clean_candidate.strip()
-
-        match = re.search(r'(\{.*\})|(\[.*\])', clean_candidate, re.DOTALL)
-        if match:
-            clean_candidate = match.group(0)
-
-        parsed = json.loads(clean_candidate)
-        if not isinstance(parsed, dict):
-            return []
-        terms_data = parsed.get("t")
+        terms_data = _ledger_terms_from_response(strip_reasoning_blocks(response_text))
         if terms_data is None:
-            terms_data = parsed.get("terms", [])
-        if not isinstance(terms_data, list):
+            import logging
+            logging.getLogger(__name__).warning("No consistency ledger found in the model response.")
             return []
 
         drift_findings = []

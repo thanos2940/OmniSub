@@ -893,12 +893,12 @@ def _is_safe_imported_dir_path(
             if not rt_ok:
                 return False, rt_reason
         else:
+            # Checked even when nothing exists there yet: the folder may be created after the import.
             p = Path(value.rstrip("/\\"))
             try:
-                if p.exists() or p.parent.exists():
-                    if not is_path_within_roots(p.resolve(), allowed_roots):
-                        return False, "resolves outside allowed roots"
-            except OSError as e:
+                if not is_path_within_roots(p.resolve(), allowed_roots):
+                    return False, "resolves outside allowed roots"
+            except (OSError, RuntimeError, ValueError) as e:
                 return False, f"os error: {e}"
     elif require_contained:
         if not is_cross_platform_path_within_raw_roots(value, allowed_raw_roots):
@@ -1055,12 +1055,12 @@ def _is_safe_imported_file_path(
             if os.path.isdir(value):
                 return False, "points to a local directory"
             if allowed_roots is not None:
-                p = Path(value)
-                if p.exists() or p.parent.exists():
-                    if not is_path_within_roots(p.resolve(), allowed_roots):
-                        return False, "resolves outside allowed roots"
-        except OSError:
-            pass
+                # Checked even when nothing exists there yet: the folder may be created after the import.
+                if not is_path_within_roots(Path(value).resolve(), allowed_roots):
+                    return False, "resolves outside allowed roots"
+        except (OSError, RuntimeError, ValueError) as e:
+            if allowed_roots is not None:
+                return False, f"os error: {e}"
 
     return True, ""
 

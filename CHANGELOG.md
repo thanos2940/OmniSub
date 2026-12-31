@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.10.1 — 2026-12-30
+
+**Security**
+- Embedded subtitle extraction, health-check media directory checks, and backup imports now enforce strict media-root containment unconditionally.
+
+**Translation quality**
+- Preserves native ASS line breaks with tag-aware restoration, extracts consistency ledger JSON using balanced spans, and guards structured fallbacks against blank text entries.
+- Greek normalization now strips tonos from dialytika vowels (`ΐ`/`ΰ` → `ϊ`/`ϋ`) and preserves accents when matching Greek definite articles.
+- Regional language variants (such as `pt-BR` and Chinese variants) and `grk` aliases are derived directly from language profiles across disk sync and routing; capitalized name homographs are guarded in verbatim English checks.
+- Line recovery and consistency share resolved project metadata; `flag_rows` fallback is gated behind `primary_code`; deterministically scrubbed rows reconcile their review flags; `clean_srt` strips empty italic shells and multi-line speaker labels.
+
+**Speed & interface**
+- SRT and WebVTT timestamp shifting now runs directly without a pysubs2 round-trip.
+- Top bar activity pill, popover, runner logs, character profile cards, library check scans, combobox listeners, and waiting countdowns are isolated/virtualized and avoid unnecessary re-renders.
+- Runner and Autopilot status ETags exclude noisy log and internal loop timestamps, hidden Queue tab polling is disabled, and `TopBar` refreshes review counts on targeted `review_updated` events.
+
 ## 1.10.0 — 2026-12-29
 
 **Translation quality**
