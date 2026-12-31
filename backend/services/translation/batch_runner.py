@@ -656,7 +656,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
         model = global_config.get("default_translation_model", "gemini-flash-lite-latest")
     active_model_var.set(model)
     try:
-        metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
+        metadata = await asyncio.to_thread(storage.load_effective_project_metadata, project_name)
         if not metadata:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -928,7 +928,7 @@ async def _process_retranslation_for_comparison(
     except Exception:
         pass
     try:
-        project_meta = await asyncio.to_thread(storage.load_project_metadata, project_name)
+        project_meta = await asyncio.to_thread(storage.load_effective_project_metadata, project_name)
         if not project_meta:
             update_job(job_id, status="failed", message="Project not found")
             return

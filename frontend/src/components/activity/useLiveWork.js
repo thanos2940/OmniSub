@@ -75,12 +75,33 @@ const summaryEqual = (a, b) => {
     );
 };
 
+// The log of one background job for QueueLogsModal: `logs` is { title, lines }, null while closed.
+export function useJobLogs() {
+    const [logs, setLogs] = useState(null);
+
+    // The snapshot carries the last 50 log lines; the job itself has them all.
+    const showLogs = useCallback(async (job) => {
+        const title = jobTitle(job);
+        setLogs({ title, lines: job.logs || [] });
+        try {
+            const res = await api.getJob(job.id);
+            if (Array.isArray(res.data?.logs)) setLogs({ title, lines: res.data.logs });
+        } catch {
+            // keep the lines the snapshot had
+        }
+    }, []);
+
+    const closeLogs = useCallback(() => setLogs(null), []);
+
+    return { logs, showLogs, closeLogs };
+}
+
 // The live work from the shared activity snapshot (no request of its own) and what can be done about it:
 // cancel or put back an episode, cancel or dismiss a background job, read a job's log.
 export function useLiveWork({ includeSummary = true } = {}) {
     const { cancelJob, removeJob, refresh } = useJobActions();
     const toast = useToast();
-    const [logs, setLogs] = useState(null);   // { title, lines } for QueueLogsModal
+    const { logs, showLogs, closeLogs } = useJobLogs();
 
     const rows = useJobSelector(
         (state) => liveQueueRows(state.snapshot, state.activeJobs),
@@ -121,21 +142,9 @@ export function useLiveWork({ includeSummary = true } = {}) {
         toast.info('Cancel requested.');
     }, [cancelJob, toast]);
 
-    // The snapshot carries the last 50 log lines; the job itself has them all.
-    const showLogs = useCallback(async (job) => {
-        const title = jobTitle(job);
-        setLogs({ title, lines: job.logs || [] });
-        try {
-            const res = await api.getJob(job.id);
-            if (Array.isArray(res.data?.logs)) setLogs({ title, lines: res.data.logs });
-        } catch {
-            // keep the lines the snapshot had
-        }
-    }, []);
-
     return {
         snapshot, rows, jobs, finished, logs,
-        closeLogs: useCallback(() => setLogs(null), []),
+        closeLogs,
         cancelRow, releaseRow, cancelJob: cancelBackgroundJob, dismissJob: removeJob, showLogs,
     };
 }

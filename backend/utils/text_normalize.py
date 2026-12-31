@@ -158,7 +158,7 @@ def is_sublist(sub: List[str], parent: List[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 _ACCENT_TO_PLAIN = {
-    'ά': 'α', 'έ': 'ε', 'ή': 'η', 'ί': 'ι', 'ό': 'ο', 'ύ': 'υ', 'ώ': 'ω',
+    'ά': 'α', 'έ': 'ε', 'ή': 'η', 'ί': 'ι', 'ό': 'ο', 'ύ': 'υ', 'ώ': 'ω', 'ΐ': 'ϊ', 'ΰ': 'ϋ',
     'Ά': 'Α', 'Έ': 'Ε', 'Ή': 'Η', 'Ί': 'Ι', 'Ό': 'Ο', 'Ύ': 'Υ', 'Ώ': 'Ω',
 }
 
@@ -166,6 +166,16 @@ _PLAIN_TO_ACCENT = {
     'α': 'ά', 'ε': 'έ', 'η': 'ή', 'ι': 'ί', 'ο': 'ό', 'υ': 'ύ', 'ω': 'ώ', 'ϊ': 'ΐ', 'ϋ': 'ΰ',
     'Α': 'Ά', 'Ε': 'Έ', 'Η': 'Ή', 'Ι': 'Ί', 'Ο': 'Ό', 'Υ': 'Ύ', 'Ω': 'Ώ',
 }
+
+_TONOS_MARKS = frozenset(("\u0301", "\u0300", "\u0342"))
+
+
+def _strip_greek_tonos_only(word: str) -> str:
+    """Strip only tonos combining marks while preserving diaeresis (ϊ/ϋ) and final sigma (ς)."""
+    nfd = unicodedata.normalize("NFD", word)
+    stripped = "".join(ch for ch in nfd if ch not in _TONOS_MARKS)
+    return unicodedata.normalize("NFC", stripped)
+
 
 # Known canonical Japanese character name forms in Modern Greek anime localization
 _CANONICAL_JAPANESE_NAMES_GREEK = {
@@ -237,7 +247,7 @@ def greek_syllable_nuclei(word: str) -> List[int]:
     """Per syllable of a Greek word, the index of the letter that carries its accent: the second letter of a
     digraph (ου, αι, ει, οι, αυ, ευ, υι), the vowel after a glide ι (consonant + ι + vowel is one syllable:
     "Κιο-το", "Ριουκ"), otherwise the vowel. ϊ and ϋ always start a syllable of their own."""
-    w = "".join(_ACCENT_TO_PLAIN.get(c, c) for c in word).lower().replace("ΐ", "ϊ").replace("ΰ", "ϋ")
+    w = "".join(_ACCENT_TO_PLAIN.get(c, c) for c in word).lower()
     out: List[int] = []
     i, n = 0, len(w)
     while i < n:
@@ -266,7 +276,7 @@ def shift_greek_accent_to_first_syllable(word: str) -> str:
     if not word or len(word) < 2:
         return word
 
-    clean_word = "".join(_ACCENT_TO_PLAIN.get(ch, ch) for ch in word)
+    clean_word = _strip_greek_tonos_only(word)
     nuclei = greek_syllable_nuclei(clean_word)
     if len(nuclei) <= 1:
         return word
@@ -344,7 +354,7 @@ def fix_japanese_name_greek_tonos(name: str, guess: bool = False) -> str:
             continue
 
         lower_token = token.lower()
-        clean_lower = "".join(_ACCENT_TO_PLAIN.get(c, c) for c in lower_token)
+        clean_lower = _strip_greek_tonos_only(lower_token)
 
         corrected_lower = None
         # 1. Direct canonical lookup (covers accented and unaccented variants)
@@ -369,7 +379,7 @@ def fix_japanese_name_greek_tonos(name: str, guess: bool = False) -> str:
         if corrected_lower:
             # Modern Greek orthography: All-caps words do NOT take tonos accents
             if token.isupper():
-                clean_upper = "".join(_ACCENT_TO_PLAIN.get(c, c) for c in token)
+                clean_upper = _strip_greek_tonos_only(token)
                 out_tokens.append(clean_upper)
             elif token and token[0].isupper():
                 out_tokens.append(corrected_lower.capitalize())
@@ -450,9 +460,9 @@ def normalize_japanese_term(source: str, translation: str, japanese_work: bool) 
     out = []
     for token, is_markup in _tokenize_preserving_markup(fixed):
         if not is_markup and token and any(c.isalpha() for c in token) and _GREEK_LETTER.search(token) and _transliterates(token, romaji):
-            shifted = shift_greek_accent_to_first_syllable("".join(_ACCENT_TO_PLAIN.get(c, c) for c in token.lower()))
+            shifted = shift_greek_accent_to_first_syllable(token.lower())
             if token.isupper():
-                token = "".join(_ACCENT_TO_PLAIN.get(c, c) for c in token)
+                token = _strip_greek_tonos_only(token)
             elif token[0].isupper():
                 token = shifted.capitalize()
             else:
@@ -1409,7 +1419,6 @@ def sanitize_translation_text(
 _GREEK_LETTER = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
 _GREEK_WORD_FULL_RE = re.compile(r"^[\u0370-\u03FF\u1F00-\u1FFF]+$")
 _TAG_OR_OVERRIDE = re.compile(r"(\{[^}]*\}|<[^>]+>)")
-_TONOS_MARKS = frozenset(("\u0301", "\u0300", "\u0342"))
 _PROPER_NOUN_GLOSSARY_TYPES = frozenset({"character", "person", "name", "location", "place"})
 
 
@@ -1417,13 +1426,6 @@ def _count_greek_tonos(word: str) -> int:
     """Count tonos/accent combining marks in a Greek token (2+ indicates enclitic double stress)."""
     nfd = unicodedata.normalize("NFD", word)
     return sum(1 for ch in nfd if ch in _TONOS_MARKS)
-
-
-def _strip_greek_tonos_only(word: str) -> str:
-    """Strip only tonos combining marks while preserving diaeresis (ϊ/ϋ) and final sigma (ς)."""
-    nfd = unicodedata.normalize("NFD", word)
-    stripped = "".join(ch for ch in nfd if ch not in _TONOS_MARKS)
-    return unicodedata.normalize("NFC", stripped)
 
 
 def _is_proper_noun_glossary_entry(entry: Dict, src: str, tgt: str) -> bool:

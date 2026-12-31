@@ -520,13 +520,20 @@ for _p in _PROFILE_LIST:
         _BY_NAME_LOWER[_n.lower()] = _p
     for _c2 in _p.iso639_2:
         _BY_CODE_LOWER.setdefault(_c2.lower(), _p)
-# Legacy Greek alias accepted across subtitle/QC helpers without altering iso639_2 filename tags.
-_BY_CODE_LOWER["grk"] = PROFILES["el"]
+# Legacy codes accepted across subtitle/QC helpers without altering iso639_2 filename tags.
+LEGACY_CODE_ALIASES: Dict[str, str] = {"grk": "el"}
+for _alias, _code in LEGACY_CODE_ALIASES.items():
+    _BY_CODE_LOWER[_alias] = PROFILES[_code]
 
 
 def all_base_profiles() -> List[LanguageProfile]:
     """Return all non-variant base language profiles."""
     return [p for p in _PROFILE_LIST if not p.is_variant]
+
+
+def all_variant_profiles() -> List[LanguageProfile]:
+    """Return the regional variant profiles (``pt-BR``, ``zh-Hans``, ...)."""
+    return [p for p in _PROFILE_LIST if p.is_variant]
 
 
 def get_profile(code_or_name: Optional[str]) -> Optional[LanguageProfile]:
