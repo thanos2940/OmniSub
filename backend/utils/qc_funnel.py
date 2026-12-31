@@ -253,7 +253,7 @@ def _verbatim_english_copy(source: str, translated: str, kept_terms: Iterable[st
     if len(words) < 2:
         return False
     return any(
-        (word[0].islower() or _is_common_english(word))
+        (word[0].islower() or (_is_common_english(word) and word.lower() not in _NAME_HOMOGRAPHS))
         and word.lower() not in _SHARED_LATIN_WORDS and word.casefold() not in kept_terms
         for word in words
     )

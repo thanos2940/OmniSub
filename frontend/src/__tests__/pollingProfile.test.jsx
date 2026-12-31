@@ -16,6 +16,8 @@ vi.mock('../api', () => ({
         getAutopilotItems: vi.fn(),
         getJob: vi.fn(),
         cancelJob: vi.fn(),
+        pauseQueue: vi.fn(async () => ({ data: {} })),
+        resumeQueue: vi.fn(async () => ({ data: {} })),
     },
 }));
 
@@ -259,10 +261,14 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         });
         expect(totalRequests(idleCounts)).toBe(4);
 
-        // LOG_EVENTS still triggers a runner refresh even while stopped and log drawer closed
-        act(() => {
-            window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type: 'agent_runner_log' } }));
+        // While the log drawer is closed a routine log line fetches nothing; an error still does (lastError)
+        const logEvent = (level) => act(() => {
+            window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type: 'agent_runner_log', level } }));
         });
+        logEvent('info');
+        await tick(2000);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(0);
+        logEvent('error');
         await tick(0);
         expect(api.getAgentRunner).toHaveBeenCalledTimes(1);
 
@@ -342,14 +348,13 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         expect(countPeriodicRequests().queue).toBe(4);
     });
 
-    it('pauses periodic queue polling and throttles idle autopilot polling on autopilot tab (cutting 27 req/min to 7 req/min) and refreshes on return', async () => {
+    it('never fetches the hidden queue on the autopilot tab, throttles idle autopilot polling, and refreshes on return', async () => {
         renderApp('/activity?tab=autopilot', <ActivityPage />);
         await tick(0);
         act(() => { MockWebSocket.instances[0]?.open(); });
         await tick(0);
 
-        // Initial queue fetch populated tab badge counts
-        expect(api.getQueue).toHaveBeenCalledTimes(1);
+        expect(api.getQueue).toHaveBeenCalledTimes(0);
 
         clearApiCounts();
         await tick(60000);
@@ -367,7 +372,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         });
         expect(totalRequests(autopilotCounts)).toBe(7);
 
-        // QUEUE_EVENTS still refreshes queue data for badge counts while on autopilot tab
+        // Neither queue events nor coming back to the browser tab fetch the queue while on the autopilot tab
         api.getQueue.mockResolvedValue({
             data: {
                 items: [{ id: 1, status: 'pending', project_name: 'Show', episode_name: 'S01E01' }],
@@ -376,11 +381,17 @@ describe('Visibility pause and adaptive idle polling profile', () => {
                 paused: false,
             },
         });
-        act(() => {
-            window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type: 'queue_updated' } }));
-        });
-        await tick(0);
-        expect(api.getQueue).toHaveBeenCalledTimes(1);
+        for (const type of ['queue_updated', 'agent_task_claimed', 'queue_updated']) {
+            act(() => { window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type } })); });
+            await tick(1100);
+        }
+        for (let i = 0; i < 3; i += 1) {
+            act(() => { setHidden(true); });
+            await tick(100);
+            act(() => { setHidden(false); });
+            await tick(100);
+        }
+        expect(api.getQueue).toHaveBeenCalledTimes(0);
 
         // Switching from autopilot back to queue runs one immediate refresh and resumes 10s polling while active
         api.getQueue.mockClear();
@@ -390,5 +401,44 @@ describe('Visibility pause and adaptive idle polling profile', () => {
 
         await tick(10000);
         expect(api.getQueue).toHaveBeenCalledTimes(2);
+    });
+
+    it('resumes a paused Gemini queue from the autopilot tab, where the queue list itself is not loaded', async () => {
+        setupDefaultMocks(makeSnapshot({
+            translation_engine: 'model',
+            worker: { paused: true, pending: 1, running: 0 },
+        }));
+        renderApp('/activity?tab=autopilot', <ActivityPage />);
+        await tick(0);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Resume translations' }));
+        await tick(0);
+        expect(api.resumeQueue).toHaveBeenCalledTimes(1);
+        expect(api.pauseQueue).not.toHaveBeenCalled();
+        expect(api.getQueue).not.toHaveBeenCalled();
+    });
+
+    it('keeps the review count at 1 request per minute through queue_updated bursts and refreshes on review events', async () => {
+        renderApp('/', <div />);
+        await tick(0);
+        act(() => { MockWebSocket.instances[0]?.open(); });
+        await tick(0);
+        const send = (type) => act(() => {
+            window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type } }));
+        });
+
+        api.getGlobalReviewCount.mockClear();
+        for (let i = 0; i < 120; i += 1) {
+            send('queue_updated');
+            await tick(500);
+        }
+        expect(api.getGlobalReviewCount).toHaveBeenCalledTimes(1);   // the 60 s fallback
+
+        for (const type of ['review_updated', 'agent_submission', 'task_completed', 'sync_completed']) {
+            api.getGlobalReviewCount.mockClear();
+            send(type);
+            await tick(1100);
+            expect(api.getGlobalReviewCount, type).toHaveBeenCalledTimes(1);
+        }
     });
 });

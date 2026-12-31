@@ -32,6 +32,17 @@ def normalize_orig_indexes(v) -> List[int]:
     return [int(v)]
 
 
+# "JOHN:" at the start of any line of a cue, also after a dialogue dash or an opening <i> (which stay).
+_SPEAKER_LABEL_RE = re.compile(
+    r"^([ \t]*(?:[-–—][ \t]*)?(?:<i>[ \t]*(?:[-–—][ \t]*)?)?)[A-Z][a-zA-Z ]{1,15}:", re.MULTILINE
+)
+_EMPTY_ITALICS_RE = re.compile(r"<i>(\s*)</i>")
+
+
+def _visible(text: str) -> str:
+    return re.sub(r'<[^>]+>', '', text or "").strip()
+
+
 def clean_srt(
     parsed: List[Dict],
     options: Optional[Dict] = None
@@ -66,13 +77,21 @@ def clean_srt(
 
         # 2. Clean SDH cues
         if strip_sdh:
+            before_sdh = text
             # Strip bracketed cues [...] and (...)
             text = re.sub(r'\[[^\]]*\]', '', text)
             text = re.sub(r'\([^\)]*\)', '', text)
             # Strip musical notes
             text = re.sub(r'[♪♫#]+', '', text)
             # Strip speaker labels
-            text = re.sub(r'^[A-Z][a-zA-Z\s]{1,15}:', '', text)
+            text = _SPEAKER_LABEL_RE.sub(r'\1', text)
+            if text != before_sdh:
+                # What was removed may leave blanks next to an italic tag: move them outside it.
+                text = _EMPTY_ITALICS_RE.sub(r'\1', text)
+                text = re.sub(r'<i>(\s+)', r'\1<i>', text)
+                text = re.sub(r'(\s+)</i>', r'</i>\1', text)
+
+        text = _EMPTY_ITALICS_RE.sub(r'\1', text)
 
         # Clean whitespace
         text = text.strip()
@@ -90,18 +109,18 @@ def clean_srt(
         while i < len(cleaned):
             curr = cleaned[i]
             
-            if not curr["original"].strip():
+            if not _visible(curr["original"]):
                 i += 1
                 continue
                 
             merged_orig_indices = clean_to_orig[i].copy()
             while i + 1 < len(cleaned):
                 nxt = cleaned[i + 1]
-                if not nxt["original"].strip():
+                if not _visible(nxt["original"]):
                     i += 1
                     continue
                 
-                curr_clean = re.sub(r'<[^>]+>', '', curr["original"]).strip()
+                curr_clean = _visible(curr["original"])
                 ends_with_punctuation = curr_clean and curr_clean[-1] in (".", "?", "!", "\"", "”", "…")
                 
                 try:

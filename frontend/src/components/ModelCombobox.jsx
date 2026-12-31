@@ -76,6 +76,7 @@ const ModelCombobox = ({
     }, [isOpen, geminiModels.length, loadModels]);
 
     useEffect(() => {
+        if (!isOpen) return undefined;
         const handler = (e) => {
             if (containerRef.current && !containerRef.current.contains(e.target)) {
                 setIsOpen(false);
@@ -83,7 +84,7 @@ const ModelCombobox = ({
         };
         document.addEventListener('mousedown', handler);
         return () => document.removeEventListener('mousedown', handler);
-    }, []);
+    }, [isOpen]);
 
     const trimmedInput = (inputValue || '').trim();
     const query = (inputValue || '').toLowerCase();
