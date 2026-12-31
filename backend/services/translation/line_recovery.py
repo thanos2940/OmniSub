@@ -60,7 +60,7 @@ async def _retranslate_minority_lines(
 
     from utils.model_resolver import resolve_model
     from utils.language_codes import to_code
-    metadata = storage.load_project_metadata(project_name) or {}
+    metadata = storage.load_effective_project_metadata(project_name)
     model_name = resolve_model("reconciliation", metadata)
     primary_code = to_code(metadata.get("target_language", "Greek"))
 
@@ -280,7 +280,7 @@ async def _translate_missing_lines_with_context(
     """
     loaded_proj_meta: Optional[Dict] = None
     if translate_lyrics is None:
-        loaded_proj_meta = storage.load_project_metadata(project_name) or {}
+        loaded_proj_meta = storage.load_effective_project_metadata(project_name)
         translate_lyrics = resolve_translate_lyrics(loaded_proj_meta)
 
     valid_indices = [
@@ -290,12 +290,17 @@ async def _translate_missing_lines_with_context(
     if not valid_indices:
         return {}
 
+    if glossary is None:   # the caller has none at hand: the project's own, with what it inherits
+        if loaded_proj_meta is None:
+            loaded_proj_meta = storage.load_effective_project_metadata(project_name)
+        glossary = loaded_proj_meta.get("glossary")
+
     apply_greek_tonos = False
     if _is_greek_target(target_lang_name, target_lang_code):
         if is_japanese is None:
             from utils.work_origin import is_japanese_work
             if loaded_proj_meta is None:
-                loaded_proj_meta = storage.load_project_metadata(project_name) or {}
+                loaded_proj_meta = storage.load_effective_project_metadata(project_name)
             is_japanese = is_japanese_work(loaded_proj_meta)
         apply_greek_tonos = bool(is_japanese)
 
@@ -311,7 +316,7 @@ async def _translate_missing_lines_with_context(
 
     if primary_lang_code is None:
         if loaded_proj_meta is None:
-            loaded_proj_meta = storage.load_project_metadata(project_name) or {}
+            loaded_proj_meta = storage.load_effective_project_metadata(project_name)
         primary_lang_code = to_code(loaded_proj_meta.get("target_language", "Greek"))
 
     recovered: Dict[int, str] = {}
@@ -523,7 +528,7 @@ async def _translate_missing_line_with_context(
     context_lines = []
 
     if primary_lang_code is None:
-        proj_meta = storage.load_project_metadata(project_name) or {}
+        proj_meta = storage.load_effective_project_metadata(project_name)
         primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
 
     def get_trans(idx):
@@ -578,7 +583,7 @@ async def _translate_missing_line_with_context(
             if _is_greek_target(target_lang_name, target_lang_code):
                 if is_japanese is None:
                     from utils.work_origin import is_japanese_work
-                    is_japanese = is_japanese_work(storage.load_project_metadata(project_name) or {})
+                    is_japanese = is_japanese_work(storage.load_effective_project_metadata(project_name))
                 apply_greek_tonos = bool(is_japanese)
             return _postprocess_recovered_translation(
                 raw_text=res,
@@ -642,7 +647,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
 
     try:
         update_job(job_id, status="running", progress=5.0, message="Scanning for missing lines...")
-        proj_meta = await asyncio.to_thread(storage.load_project_metadata, project_name)
+        proj_meta = await asyncio.to_thread(storage.load_effective_project_metadata, project_name)
         if not proj_meta:
             update_job(job_id, status="failed", message="Project not found")
             return

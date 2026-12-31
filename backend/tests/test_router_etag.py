@@ -377,6 +377,30 @@ class TestAgentRunnerEtag:
         assert third.json()["eta_minutes"] == 18.5
 
 
+    def test_quiet_poll_after_a_log_burst_returns_304_and_a_new_line_returns_200(self, client, monkeypatch):
+        from services import agent_runner
+
+        lines = [{"seq": 1, "text": "started"}]
+
+        class LoggingRunner:
+            def info(self, log_since=0, quota=False):
+                return {"running": True, "status": "running", "lanes": [], "log_seq": lines[-1]["seq"],
+                        "log": [e for e in lines if e["seq"] > log_since]}
+
+        monkeypatch.setattr(agent_runner, "get_runner", lambda: LoggingRunner())
+        since, etag = 0, None
+        for seq in range(2, 6):
+            lines.append({"seq": seq, "text": f"chunk {seq} done"})
+            burst = client.get(f"/api/agent/runner?since={since}", headers={"If-None-Match": etag} if etag else {})
+            assert burst.status_code == 200
+            assert burst.json()["log"] == [e for e in lines if e["seq"] > since]
+            since, etag = burst.json()["log_seq"], burst.headers["etag"]
+
+            quiet = client.get(f"/api/agent/runner?since={since}", headers={"If-None-Match": etag})
+            assert quiet.status_code == 304
+            assert not quiet.content
+
+
 # ---------------------------------------------------------------------------
 # GET /projects/review-queue/count
 # ---------------------------------------------------------------------------

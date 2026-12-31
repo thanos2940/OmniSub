@@ -109,6 +109,31 @@ describe('ModelCombobox WAI-ARIA and keyboard navigation', () => {
         expect(onClose).not.toHaveBeenCalled();
     });
 
+    it('listens for outside clicks only while the list is open', async () => {
+        const add = vi.spyOn(document, 'addEventListener');
+        const remove = vi.spyOn(document, 'removeEventListener');
+        const count = (spy) => spy.mock.calls.filter(([type]) => type === 'mousedown').length;
+        const listening = () => count(add) - count(remove);
+        try {
+            render(<><ModelCombobox label="Model" value="" onChange={vi.fn()} /><ModelCombobox label="Other" value="" onChange={vi.fn()} /><p>outside</p></>);
+            expect(count(add)).toBe(0);
+
+            fireEvent.focus(screen.getByRole('combobox', { name: 'Model' }));
+            expect(await screen.findByRole('listbox')).toBeInTheDocument();
+            await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(2));
+            expect(listening()).toBe(1);
+
+            fireEvent.mouseDown(screen.getByRole('listbox'));
+            expect(screen.getByRole('listbox')).toBeInTheDocument();
+            fireEvent.mouseDown(screen.getByText('outside'));
+            expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+            expect(listening()).toBe(0);
+        } finally {
+            add.mockRestore();
+            remove.mockRestore();
+        }
+    });
+
     it('supports explicit empty inherit-global option and reverts override to empty string', async () => {
         function Controlled() {
             const [val, setVal] = useState('gemini-2.5-pro');
