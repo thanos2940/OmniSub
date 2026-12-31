@@ -1040,8 +1040,9 @@ class BatchTranslator:
         # review queue is the only place the rest can surface.
         try:
             from utils.script_guard import scrub_rows, flag_rows
-            scrub_rows(rows, plan.target_code, plan.target_code if plan.is_primary else None)
-            flag_rows(rows, plan.target_code)
+            primary_code = plan.target_code if plan.is_primary else None
+            scrub_rows(rows, plan.target_code, primary_code)
+            flag_rows(rows, plan.target_code, primary_code)
         except Exception:
             pass
         gap_pct = (gap / total) if total else 1.0
@@ -1466,13 +1467,7 @@ class BatchTranslator:
         cache_sem = asyncio.Semaphore(effective_io_conc)
 
         def _load_meta_sync(project: str) -> Dict:
-            if getattr(storage.load_project_metadata, "__module__", "") != "utils.storage_modules.project_store":
-                return storage.load_project_metadata(project) or {}
-            return (
-                storage.load_resolved_project_metadata(project)
-                or storage.load_project_metadata(project)
-                or {}
-            )
+            return storage.load_effective_project_metadata(project)
 
         async def _ensure_project_metas(projects_to_load: List[str]) -> None:
             with window_ctx.lock:

@@ -15,6 +15,7 @@ a subtitle made for a different cut or frame rate and needs a different source.
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,8 +31,9 @@ MAX_OFFSET_MS = 60_000
 ALASS_SYNC_TIMEOUT_SECONDS = 120
 _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
-# Formats pysubs2 reads and writes losslessly enough to shift. Frame-based .sub and
-# .smi are left alone rather than risk mangling them.
+# ASS/SSA go through pysubs2, which reads and writes them losslessly enough. SRT and WebVTT
+# do not (it drops {\an8}, <b>, STYLE blocks, cue settings): only their timing lines are
+# rewritten. Frame-based .sub and .smi are left alone rather than risk mangling them.
 _FORMATS = {".srt": "srt", ".ass": "ass", ".ssa": "ssa", ".vtt": "vtt"}
 
 
@@ -39,10 +41,67 @@ def shiftable(path) -> bool:
     return Path(path).suffix.lower() in _FORMATS
 
 
+_SRT_TIME = r"(\d+):(\d{1,2}):(\d{1,2})([,.])(\d{1,3})"
+_SRT_TIMING_RE = re.compile(rf"^(\ufeff?[ \t]*){_SRT_TIME}([ \t]*-+>[ \t]*){_SRT_TIME}(?=\s|$)", re.MULTILINE)
+_VTT_TIME = r"(?:(\d+):)?(\d{2}):(\d{2})([.,])(\d{3})"
+_VTT_TIMING_RE = re.compile(rf"^([ \t]*){_VTT_TIME}([ \t]*-->[ \t]*){_VTT_TIME}(?=\s|$)")
+_VTT_METADATA_RE = re.compile(r"^(?:NOTE|STYLE|REGION)(?=\s|$)")
+
+
+def _to_ms(hours: Optional[str], minutes: str, seconds: str, millis: str) -> int:
+    return ((int(hours or 0) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(millis.ljust(3, "0"))
+
+
+def _format_like(ms: int, hours: Optional[str], separator: str) -> str:
+    """``ms`` written the way the original time was: same hour width, and no hours when it had none."""
+    seconds, millis = divmod(ms, 1000)
+    minutes, seconds = divmod(seconds, 60)
+    h, minutes = divmod(minutes, 60)
+    if hours is None:
+        prefix = f"{h:02d}:" if h else ""
+    else:
+        prefix = f"{h:0{len(hours)}d}:"
+    return f"{prefix}{minutes:02d}:{seconds:02d}{separator}{millis:03d}"
+
+
+def _shift_timing_match(match: re.Match, offset_ms: int) -> str:
+    lead, h1, m1, s1, sep1, ms1, arrow, h2, m2, s2, sep2, ms2 = match.groups()
+    start = max(0, _to_ms(h1, m1, s1, ms1) + offset_ms)
+    end = max(start, _to_ms(h2, m2, s2, ms2) + offset_ms)
+    return f"{lead}{_format_like(start, h1, sep1)}{arrow}{_format_like(end, h2, sep2)}"
+
+
+def _shift_srt(content: str, offset_ms: int) -> str:
+    """Only the times on the cue timing lines change; every other character stays."""
+    return _SRT_TIMING_RE.sub(lambda m: _shift_timing_match(m, offset_ms), content)
+
+
+def _shift_vtt(content: str, offset_ms: int) -> str:
+    """Like ``_shift_srt``; a ``-->`` inside a NOTE, STYLE or REGION block is not a cue."""
+    parts = re.split(r"(\r\n|\r|\n)", content)   # lines at even places, their line ends between them
+    block_start, in_metadata = True, False
+    for i in range(0, len(parts), 2):
+        line = parts[i]
+        if not line.strip():
+            block_start, in_metadata = True, False
+            continue
+        if block_start:
+            in_metadata = bool(_VTT_METADATA_RE.match(line))
+            block_start = False
+        if not in_metadata:
+            parts[i] = _VTT_TIMING_RE.sub(lambda m: _shift_timing_match(m, offset_ms), line)
+    return "".join(parts)
+
+
 def shift_text(content: str, fmt: str, offset_ms: int) -> str:
     """``content`` with every event moved by ``offset_ms`` (positive = later), never before 0."""
     if not offset_ms or not content.strip():
         return content
+    fmt = (fmt or "").strip().lower().lstrip(".")
+    if fmt == "srt":
+        return _shift_srt(content, offset_ms)
+    if fmt == "vtt":
+        return _shift_vtt(content, offset_ms)
     subs = pysubs2.SSAFile.from_string(content, format_=fmt)
     for event in subs.events:
         start = max(0, event.start + offset_ms)

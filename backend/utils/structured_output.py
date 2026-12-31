@@ -180,6 +180,26 @@ def _fix_line_count_mismatch(results: List[Dict[str, Any]], expected_count: int)
     return results
 
 
+_INDEX_KEYS = ("i", "index", "line", "line_number")
+_TEXT_KEYS = ("t", "text", "translation", "target")
+_AUXILIARY_KEYS = frozenset({"new_terms"})
+
+
+def _is_translation_item(item: Any) -> bool:
+    """True for a dict that names a line number and its text, whether or not the text is blank."""
+    if not isinstance(item, dict):
+        return False
+    keys = {k.lower(): v for k, v in item.items() if isinstance(k, str)}
+    index = next((keys[k] for k in _INDEX_KEYS if k in keys), None)
+    if index is None or isinstance(index, bool) or not any(k in keys for k in _TEXT_KEYS):
+        return False
+    try:
+        int(index)
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
 def parse_structured(
     text: str,
     expected_count: int = 0,
@@ -208,11 +228,14 @@ def parse_structured(
             logger.warning("Failed to parse structured JSON, falling back to text parsing: no valid JSON found")
         
         lines_data = None
+        explicit = False   # the payload said "these are the lines", even when there are none
         if isinstance(parsed, dict):
             if "lines" in parsed and isinstance(parsed["lines"], list):
                 lines_data = parsed["lines"]
+                explicit = True
             elif "translations" in parsed and isinstance(parsed["translations"], list):
                 lines_data = parsed["translations"]
+                explicit = True
             else:
                 # Check if parsed is a map from numeric string key to translation: {"1": "...", "2": "..."}
                 valid_num_keys = [k for k in parsed.keys() if isinstance(k, str) and k.strip().isdigit()]
@@ -228,8 +251,10 @@ def parse_structured(
                                 lines_data.append({"i": int(k), "t": v})
                 else:
                     # If model returned a list of dicts directly under a different key
-                    for val in parsed.values():
-                        if isinstance(val, list):
+                    for key, val in parsed.items():
+                        if key in _AUXILIARY_KEYS or not isinstance(val, list):
+                            continue
+                        if any(_is_translation_item(item) for item in val):
                             lines_data = val
                             break
         elif isinstance(parsed, list):
@@ -288,7 +313,10 @@ def parse_structured(
 
         if results:
             return _fix_line_count_mismatch(results, expected_count) if expected_count > 0 else results
-        if lines_data is not None and (not lines_data or any(isinstance(item, dict) for item in lines_data)):
+        # A stray "[]" or a list of something else is no answer: the lines may be in the text around it.
+        if explicit and (not lines_data or any(isinstance(item, dict) for item in lines_data)):
+            return []
+        if any(_is_translation_item(item) for item in (lines_data or [])):
             return []
     except Exception as e:
         logger.warning(f"Failed to parse structured JSON, falling back to text parsing: {e}")

@@ -18,9 +18,12 @@ from integrations.subtitle_scanner import SubtitleScannerService
 from integrations.path_resolver import PathResolver
 from services.embedded_extractor import (
     BatchDirEntryCache,
+    _confine_mapped_media_path_sync,
+    _confine_scan,
     _map_media_path_no_io,
     _resolve_missing_media_fallback_sync,
 )
+from utils.media_roots import runtime_roots, validate_runtime_path_in_roots
 from utils.source_clean import import_and_clean_srt
 from routers.schemas import ExtractEmbeddedRequest, BatchExtractEmbeddedRequest, ProbeMediaTestRequest
 
@@ -161,8 +164,6 @@ def _resolve_and_validate_media_file_sync(
     global_config: Dict,
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """Resolve media file and validate runtime root containment off the event loop."""
-    from utils.media_roots import runtime_roots, validate_runtime_path_in_roots
-
     allowed_roots = runtime_roots(global_config)
     resolved_media = _resolve_and_verify_media_file_sync(resolver, raw_path, ep_name)
     if not resolved_media:
@@ -453,6 +454,7 @@ def _preflight_batch_episode_sync(
     prefer: Optional[str],
     prefer_ass: bool,
     episode_meta_map: Optional[Dict[str, Optional[dict]]] = None,
+    allowed_roots: Optional[List[Path]] = None,
 ):
     if episode_meta_map is not None and ep_name in episode_meta_map:
         cached_meta = episode_meta_map[ep_name]
@@ -475,7 +477,17 @@ def _preflight_batch_episode_sync(
     if not raw_media_path:
         return "skip_no_media", ep_meta, None, None
 
-    resolved_media_path = _map_media_path_no_io(path_resolver, raw_media_path)
+    resolved_media_path = _confine_mapped_media_path_sync(
+        project_name,
+        ep_name,
+        raw_media_path,
+        _map_media_path_no_io(path_resolver, raw_media_path),
+        ep_meta,
+        path_resolver,
+        allowed_roots,
+    )
+    if resolved_media_path is None:
+        return "skip_blocked", ep_meta, None, None
     return "extract", ep_meta, resolved_media_path, orig_fmt
 
 
@@ -506,6 +518,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
             return
 
         source_lang, keywords, prefer_ass = _get_project_embedded_settings(proj_meta, global_config)
+        allowed_roots = await asyncio.to_thread(runtime_roots, global_config)
         prefer = (prefer or "").strip().lower()
         if prefer not in ("ass", "srt"):
             prefer = None   # the usual pick: ASS when the video has both
@@ -575,6 +588,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                     prefer,
                     prefer_ass,
                     episode_meta_map,
+                    allowed_roots,
                 )
                 if _is_cancelled():
                     return
@@ -585,6 +599,11 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                     return
                 if preflight_status == "skip_no_media":
                     update_job(job_id, log=f"[{ep_name}] Skipped: no reachable media file.")
+                    skipped += 1
+                    _record_progress()
+                    return
+                if preflight_status == "skip_blocked":
+                    update_job(job_id, log=f"[{ep_name}] Skipped: the media file is outside the allowed media folders.")
                     skipped += 1
                     _record_progress()
                     return
@@ -619,6 +638,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                         ep_meta,
                         path_resolver,
                         search_local_dirs=True,
+                        allowed_roots=allowed_roots,
                     )
                     if _is_cancelled():
                         return
@@ -657,6 +677,17 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                         return
 
                     sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=chosen_track.output_format)
+                    # Files are read and written through the validated path; caches keep the path as mapped.
+                    sidecar_ok, safe_sidecar, blocked_reason = await asyncio.to_thread(
+                        validate_runtime_path_in_roots, sidecar, allowed_roots, must_exist=False, expect_dir=False
+                    )
+                    if not sidecar_ok or safe_sidecar is None:
+                        logger.warning("Blocked embedded sidecar %r (%s/%s): %s",
+                                       str(sidecar), project_name, ep_name, blocked_reason)
+                        update_job(job_id, log=f"[{ep_name}] Skipped: subtitle file {sidecar.name} is not allowed ({blocked_reason}).")
+                        skipped += 1
+                        _record_progress()
+                        return
                     content = ""
                     wrote_sidecar = False
                     sidecar_dir_entry = None
@@ -672,7 +703,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                     if not force and sidecar_exists:
                         if _is_cancelled():
                             return
-                        existing = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
+                        existing = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(safe_sidecar))
                         if existing and embedded_subs.looks_like_usable_sub(existing, ext=chosen_track.output_format):
                             content = existing
                             update_job(
@@ -699,7 +730,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                             committing_tasks.add(current)
                         if _is_cancelled():
                             _cancel_non_committing_tasks()
-                        await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
+                        await loop.run_in_executor(None, embedded_subs.write_sidecar, safe_sidecar, content)
                         wrote_sidecar = True
                         sidecar_dir_entry = None
                     else:
@@ -713,6 +744,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                         )
                     else:
                         _, _, scan = await dir_cache.scan_media(media_path)
+                    scan = await asyncio.to_thread(_confine_scan, scan, allowed_roots, f"{project_name}/{ep_name}")
 
                     migrated_sibling = None
                     if migrate_srt and ep_meta:
