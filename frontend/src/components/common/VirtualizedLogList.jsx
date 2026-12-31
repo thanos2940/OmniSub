@@ -6,9 +6,12 @@ const DEFAULT_OVERSCAN = 15;
 const DEFAULT_FALLBACK_HEIGHT = 480;
 const DEFAULT_SMALL_LIST_THRESHOLD = 50;
 
-// Shared virtualized log viewer used by LogsPanel and QueueLogsModal.
+const renderText = (item) => item.text;
+
+// Shared virtualized log viewer used by LogsPanel, QueueLogsModal and AgentRunnerPanel.
 // Renders small lists directly for zero-overhead DOM queries, and windows large lists
 // with @tanstack/react-virtual using dynamic height measurement for wrapped lines.
+// `renderItem(item)` draws a row's content when it is more than `item.text`.
 const VirtualizedLogList = forwardRef(function VirtualizedLogList(
     {
         items,
@@ -16,6 +19,7 @@ const VirtualizedLogList = forwardRef(function VirtualizedLogList(
         className = '',
         rowClassName = '',
         emptyState = null,
+        renderItem = renderText,
         estimateSize = DEFAULT_ESTIMATE_SIZE,
         overscan = DEFAULT_OVERSCAN,
         fallbackHeight = DEFAULT_FALLBACK_HEIGHT,
@@ -87,7 +91,7 @@ const VirtualizedLogList = forwardRef(function VirtualizedLogList(
                         data-log-line
                         className={`${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}${rowExtra} ${item.className}`}
                     >
-                        {item.text}
+                        {renderItem(item)}
                     </div>
                 ))
             ) : (
@@ -108,7 +112,7 @@ const VirtualizedLogList = forwardRef(function VirtualizedLogList(
                                 }}
                                 className={`${wrap ? 'w-full whitespace-pre-wrap break-words' : 'min-w-full whitespace-pre'}${rowExtra} ${item.className}`}
                             >
-                                {item.text}
+                                {renderItem(item)}
                             </div>
                         );
                     })}
