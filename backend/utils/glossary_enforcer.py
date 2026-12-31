@@ -13,6 +13,7 @@ Usage:
 """
 
 import re
+import unicodedata
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from utils.language_codes import to_code
@@ -163,7 +164,8 @@ def _is_destructive_in_greek(
             return False
 
     # (c) Immediately preceding Greek definite article proving nominative/matching case
-    trimmed_before = _TRAILING_OPEN_WRAP_RE.sub("", vis_before)
+    # NFC first: a decomposed "ή" ends in a combining mark, which is no letter.
+    trimmed_before = _TRAILING_OPEN_WRAP_RE.sub("", unicodedata.normalize("NFC", vis_before))
     if not trimmed_before or not trimmed_before[-1].isalnum():
         return True
 
@@ -179,7 +181,9 @@ def _is_destructive_in_greek(
     ):
         return True
 
-    if _article_matches_greek_lemma(last_word, lemma):
+    # The article is matched with its accents: "ή" (or) is not the article "η".
+    accented_words = re.findall(r"\b\w+\b", trimmed_before.lower())
+    if accented_words and _article_matches_greek_lemma(accented_words[-1], lemma):
         return False
 
     return True

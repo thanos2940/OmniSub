@@ -37,12 +37,19 @@ DEFAULT_CHUNK_SIZE = 60
 _REVIEW_NOTE = "Wrong-script characters in translation"
 
 
+def _scrubbed_text(row: Dict, target_code: str) -> Optional[str]:
+    """The text ``scrub_rows`` reads and rewrites in ``row`` (the target is the primary language here)."""
+    current = (row.get("translations", {}) or {}).get(target_code)
+    return row.get("translated") if current is None else current
+
+
 def collect_project_issues(project_name: str, target_code: str) -> Dict:
     """Scrub every episode deterministically and report what is left.
 
     Returns ``{"episodes": {ep: rows}, "chars_fixed": int, "tickets": [...]}``
     where each ticket carries the episode/line it came from so a batched response
-    can be routed back. Nothing is written to disk here.
+    can be routed back. A row the scrub cleaned completely loses its wrong-script
+    review note. Nothing is written to disk here.
     """
     episodes: Dict[str, List[Dict]] = {}
     tickets: List[Dict] = []
@@ -53,6 +60,7 @@ def collect_project_issues(project_name: str, target_code: str) -> Dict:
         if not ep_data or not ep_data.get("data"):
             continue
         rows = ep_data["data"]
+        before = [_scrubbed_text(row, target_code) for row in rows]
         n_fixed = scrub_rows(rows, target_code, target_code)
 
         ep_tickets = []
@@ -68,6 +76,16 @@ def collect_project_issues(project_name: str, target_code: str) -> Dict:
                     "source": row.get("original") or "", "current": current,
                     "issues": issues,
                 })
+            elif (
+                _scrubbed_text(row, target_code) != before[i]
+                and row.get("needs_review") and row.get("review_issues")
+            ):
+                # The scrub alone cleaned this line: only its wrong-script note is outdated.
+                reconcile_review_flags(
+                    row,
+                    resolved_issues=[_REVIEW_NOTE],
+                    resolved_patterns=FOREIGN_SCRIPT_NOTE_PATTERNS,
+                )
 
         if n_fixed or ep_tickets:
             episodes[ep_name] = rows
