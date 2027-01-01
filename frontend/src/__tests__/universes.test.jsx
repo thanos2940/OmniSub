@@ -22,6 +22,7 @@ import { api } from '../api';
 import SharedTermsCard from '../components/project/SharedTermsCard';
 import UniverseShows from '../components/project/UniverseShows';
 import AddToUniverseModal from '../components/library/AddToUniverseModal';
+import { getCachedLibraryProjects, invalidateLibraryCache, seedLibraryCache } from '../utils/libraryCache';
 
 const overview = {
     candidates: [
@@ -32,7 +33,10 @@ const overview = {
     conflicts: [{ term: 'Zeon', universe: 'Ζέον', projects: [{ name: 'Gundam Zeta', translation: 'Ζίον' }] }],
 };
 
-beforeEach(() => vi.clearAllMocks());
+beforeEach(() => {
+    vi.clearAllMocks();
+    invalidateLibraryCache();
+});
 
 describe('SharedTermsCard', () => {
     it('shares a term with the rendering picked where the titles disagree', async () => {
@@ -73,5 +77,17 @@ describe('AddToUniverseModal', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Create universe' }));
         await waitFor(() => expect(api.createUniverse).toHaveBeenCalledWith('Gundam', ['Gundam 0079', 'Gundam Zeta']));
         expect(onDone).toHaveBeenCalled();
+    });
+});
+
+describe('UniverseShows and the shared library list (#639)', () => {
+    it('picks from the list another page already loaded, which is read again after linking', async () => {
+        seedLibraryCache({ series: [{ name: 'Seeded show' }] }, 'W/"1"');
+        render(<MemoryRouter><UniverseShows universe="Gundam" members={[]} onChanged={vi.fn()} toast={toast} /></MemoryRouter>);
+        fireEvent.click(screen.getAllByRole('button', { name: 'Link titles' })[0]);
+        fireEvent.click(await screen.findByRole('checkbox', { name: /Seeded show/ }));
+        expect(api.getLibrary).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: 'Link 1' }));
+        await waitFor(() => expect(getCachedLibraryProjects().projects).toBeNull());
     });
 });

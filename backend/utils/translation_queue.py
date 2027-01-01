@@ -8,7 +8,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Dict, Optional, Sequence, Set, Tuple, Union, Any
+from typing import Iterable, List, Dict, Optional, Sequence, Set, Tuple, Union, Any
 
 from utils.paths import DB_FILE
 
@@ -717,7 +717,7 @@ class TranslationQueue:
                             conn.rollback()
                         raise
                 if mutated:
-                    self._changed("enqueue")
+                    self._changed("enqueue", project_name=project_name)
                 return result_id
             except sqlite3.OperationalError as e:
                 if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < max_retries - 1:
@@ -881,7 +881,7 @@ class TranslationQueue:
                             conn.rollback()
                         raise
                 if result_ids:
-                    self._changed("enqueue_many")
+                    self._changed("enqueue_many", project_names={item[1] for item in prepared})
                 return result_ids
             except sqlite3.OperationalError as e:
                 if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < max_retries - 1:
@@ -908,7 +908,8 @@ class TranslationQueue:
         for that engine, with ``note`` as its last message. True when the item was still there to hand over."""
         import json as _json
         with self._conn() as conn:
-            row = conn.execute("SELECT options FROM translation_queue WHERE id = ?", (item_id,)).fetchone()
+            row = conn.execute("SELECT options, project_name FROM translation_queue WHERE id = ?",
+                               (item_id,)).fetchone()
             if not row:
                 return False
             try:
@@ -923,7 +924,7 @@ class TranslationQueue:
                 "'paused_daily_limit')",
                 (note[:2000], _json.dumps(opts, ensure_ascii=False), item_id))
             conn.commit()
-        self._changed("hand_over")
+        self._changed("hand_over", project_name=row["project_name"])
         return cur.rowcount > 0
 
     def claim_next_for_agent(self, max_priority: Optional[int] = None) -> Optional[Dict]:
@@ -1006,7 +1007,7 @@ class TranslationQueue:
                             item["status"] = "running"
                             item["started_at"] = now_str
                             item["attempts"] += 1
-                            self._changed("claimed")
+                            self._changed("claimed", project_name=item["project_name"])
                             return item
                         else:
                             conn.commit()
@@ -1029,7 +1030,8 @@ class TranslationQueue:
         now_str = datetime.now(timezone.utc).isoformat()
         item_id_str = str(item_id)
         with self._conn() as conn:
-            cursor = conn.execute(
+            changed, project = self._write_item(
+                conn, item_id_str,
                 """
                 UPDATE translation_queue
                 SET status = 'postponed', updated_at = ?
@@ -1037,9 +1039,8 @@ class TranslationQueue:
                 """,
                 (now_str, item_id_str, item_id)
             )
-            conn.commit()
-            self._changed("postpone_item")
-            return cursor.rowcount > 0
+            self._changed("postpone_item", project_name=project)
+            return changed > 0
 
     # States Run Now / Continue may move to 'queued': waiting or finished without success.
     # Never 'running' (a lane owns it — re-queueing it lets a second lane claim the same
@@ -1056,7 +1057,8 @@ class TranslationQueue:
         status_list = ", ".join(f"'{s}'" for s in self.CONTINUABLE_STATUSES)
         with self._conn() as conn:
             if boost_priority:
-                cursor = conn.execute(
+                changed, project = self._write_item(
+                    conn, item_id_str,
                     f"""
                     UPDATE translation_queue
                     SET status = 'queued', next_retry_at = NULL, priority = 10, updated_at = ?
@@ -1065,7 +1067,8 @@ class TranslationQueue:
                     (now_str, item_id_str, item_id)
                 )
             else:
-                cursor = conn.execute(
+                changed, project = self._write_item(
+                    conn, item_id_str,
                     f"""
                     UPDATE translation_queue
                     SET status = 'queued', next_retry_at = NULL, updated_at = ?
@@ -1073,9 +1076,8 @@ class TranslationQueue:
                     """,
                     (now_str, item_id_str, item_id)
                 )
-            conn.commit()
-            self._changed("continue_item")
-            return cursor.rowcount > 0
+            self._changed("continue_item", project_name=project)
+            return changed > 0
 
     def stop_item(self, item_id: Union[int, str]) -> bool:
         """Cancels queued/postponed/pending items (status = 'cancelled'), and if status == 'running',
@@ -1098,7 +1100,8 @@ class TranslationQueue:
             pass
 
         with self._conn() as conn:
-            cursor = conn.execute(
+            changed, project = self._write_item(
+                conn, item_id_str,
                 """
                 UPDATE translation_queue
                 SET status = 'cancelled', updated_at = ?
@@ -1106,9 +1109,8 @@ class TranslationQueue:
                 """,
                 (now_str, item_id_str, item_id)
             )
-            conn.commit()
-            self._changed("stop_item")
-            return cursor.rowcount > 0
+            self._changed("stop_item", project_name=project)
+            return changed > 0
 
     def claim_backlog_window(self, limit: int = 200) -> List[Dict]:
         """Atomically claim up to ``limit`` pending BACKLOG items (-> running) for batch
@@ -1141,7 +1143,8 @@ class TranslationQueue:
                             r["status"] = "running"
                             r["attempts"] += 1
                         conn.commit()
-                        self._changed("claim_backlog_window")
+                        if rows:
+                            self._changed("claim_backlog_window", project_names={r["project_name"] for r in rows})
                         return rows
                     except Exception:
                         conn.rollback()
@@ -1155,9 +1158,9 @@ class TranslationQueue:
     def repend(self, item_id: str) -> None:
         """Return a claimed item to 'pending' (e.g. batch submission failed)."""
         with self._conn() as conn:
-            conn.execute("UPDATE translation_queue SET status='pending', started_at=NULL WHERE id=?", (item_id,))
-            conn.commit()
-        self._changed("repend")
+            _, project = self._write_item(
+                conn, item_id, "UPDATE translation_queue SET status='pending', started_at=NULL WHERE id=?", (item_id,))
+        self._changed("repend", project_name=project)
 
     def update_status(self, item_id: str, status: Optional[str] = None, error: Any = _UNSET,
                       started_at: Any = _UNSET, completed_at: Any = _UNSET,
@@ -1187,10 +1190,15 @@ class TranslationQueue:
         values = list(updates.values()) + [item_id]
 
         with self._conn() as conn:
-            conn.execute(f"UPDATE translation_queue SET {set_clause} WHERE id = ?", values)
-            conn.commit()
+            sql = f"UPDATE translation_queue SET {set_clause} WHERE id = ?"
+            project = None
+            if status is not None:
+                _, project = self._write_item(conn, item_id, sql, values)
+            else:   # progress and log writes send no event
+                conn.execute(sql, values)
+                conn.commit()
         if status is not None:
-            self._changed("update_status")
+            self._changed("update_status", project_name=project)
         if status == "completed" and review_count is not _UNSET:
             self._review_changed(item_id, review_count)
 
@@ -1204,12 +1212,31 @@ class TranslationQueue:
         except Exception:
             pass
 
-    def _changed(self, reason: str) -> None:
-        """Tell the UI the queue changed (coalesced; best effort)."""
+    @staticmethod
+    def _write_item(conn: sqlite3.Connection, item_id: Union[int, str], sql: str,
+                    params: Sequence[Any]) -> Tuple[int, Optional[str]]:
+        """Run one write on a queue item and read whose project it is, in the same transaction (the item may be gone
+        afterwards). Returns ``(rows changed, project name)``; the project is None for an unknown id."""
+        own_tx = not conn.in_transaction
+        if own_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT project_name FROM translation_queue WHERE id = ?", (str(item_id),)).fetchone()
+            changed = conn.execute(sql, params).rowcount
+            conn.commit()
+        except Exception:
+            if own_tx and conn.in_transaction:
+                conn.rollback()
+            raise
+        return changed, (row["project_name"] if row else None)
+
+    def _changed(self, reason: str, *, project_name: Optional[str] = None,
+                 project_names: Optional[Iterable[str]] = None) -> None:
+        """Tell the UI the queue changed (coalesced; best effort). Without a project the change is for all of them."""
         _bump_queue_state_version()
         try:
             from utils.event_broadcaster import queue_changed
-            queue_changed(reason)
+            queue_changed(reason, project_name=project_name, project_names=project_names)
         except Exception:
             pass
 
@@ -1871,13 +1898,13 @@ class TranslationQueue:
     def cancel(self, item_id: str) -> bool:
         """Cancel a queue item."""
         with self._conn() as conn:
-            cursor = conn.execute(
+            changed, project = self._write_item(
+                conn, item_id,
                 "UPDATE translation_queue SET status = 'cancelled' WHERE id = ? AND status IN ('pending', 'queued', 'running', 'failed', 'paused_daily_limit', 'postponed')",
                 (item_id,)
             )
-            conn.commit()
-            self._changed("cancel")
-            return cursor.rowcount > 0
+            self._changed("cancel", project_name=project)
+            return changed > 0
 
     def cancel_many(self, item_ids: Sequence[Union[str, int]]) -> int:
         """Cancel multiple queue items in one transaction and emit one change event."""
@@ -1885,6 +1912,9 @@ class TranslationQueue:
         if not unique_ids:
             return 0
         cancelled = 0
+        # Whose items they were, from the UPDATE itself; an SQLite without RETURNING reports a change for every project.
+        returning = " RETURNING project_name" if sqlite3.sqlite_version_info >= (3, 35) else ""
+        projects: Set[str] = set()
         with self._conn() as conn:
             started_tx = not conn.in_transaction
             if started_tx:
@@ -1896,10 +1926,15 @@ class TranslationQueue:
                     cursor = conn.execute(
                         f"UPDATE translation_queue SET status = 'cancelled' "
                         f"WHERE id IN ({placeholders}) "
-                        f"AND status IN ('pending', 'queued', 'running', 'failed', 'paused_daily_limit', 'postponed')",
+                        f"AND status IN ('pending', 'queued', 'running', 'failed', 'paused_daily_limit', 'postponed'){returning}",
                         chunk,
                     )
-                    cancelled += cursor.rowcount
+                    if returning:
+                        rows = cursor.fetchall()
+                        cancelled += len(rows)
+                        projects.update(row[0] for row in rows)
+                    else:
+                        cancelled += cursor.rowcount
                 if started_tx:
                     conn.commit()
             except Exception:
@@ -1907,7 +1942,7 @@ class TranslationQueue:
                     conn.rollback()
                 raise
         if cancelled > 0:
-            self._changed("cancel")
+            self._changed("cancel", project_names=projects or None)
         return cancelled
 
     def release_agent_items(self) -> int:
@@ -1966,30 +2001,27 @@ class TranslationQueue:
     def delete_item(self, item_id: str) -> bool:
         """Permanently remove a queue item by ID."""
         with self._conn() as conn:
-            cursor = conn.execute("DELETE FROM translation_queue WHERE id = ?", (item_id,))
-            conn.commit()
-            self._changed("delete_item")
-            return cursor.rowcount > 0
+            changed, project = self._write_item(
+                conn, item_id, "DELETE FROM translation_queue WHERE id = ?", (item_id,))
+            self._changed("delete_item", project_name=project)
+            return changed > 0
 
     def retry_now(self, item_id: str) -> None:
         """Force retry of a failed or paused task immediately."""
         with self._conn() as conn:
-            conn.execute(
+            _, project = self._write_item(
+                conn, item_id,
                 "UPDATE translation_queue SET status = 'pending', next_retry_at = NULL, attempts = 0 WHERE id = ? AND status IN ('failed', 'cancelled', 'paused_daily_limit', 'pending')",
                 (item_id,)
             )
-            conn.commit()
-        self._changed("retry_now")
+        self._changed("retry_now", project_name=project)
 
     def prioritize(self, item_id: str, priority: int = 0) -> None:
         """Bump priority of a task to high (0, or ``priority``)."""
         with self._conn() as conn:
-            conn.execute(
-                "UPDATE translation_queue SET priority = ? WHERE id = ?",
-                (priority, item_id)
-            )
-            conn.commit()
-        self._changed("prioritize")
+            _, project = self._write_item(
+                conn, item_id, "UPDATE translation_queue SET priority = ? WHERE id = ?", (priority, item_id))
+        self._changed("prioritize", project_name=project)
 
     def unpause_daily_limit_items(self, is_model_exhausted_fn=None) -> None:
         """Resume any tasks paused due to daily rate limit exhaustion, optionally checking if their model is unexhausted."""
@@ -2218,7 +2250,7 @@ class TranslationQueue:
                     (now_str, project_name)
                 )
                 conn.commit()
-                self._changed("update_project_priority")
+                self._changed("update_project_priority", project_name=project_name)
                 return {"updated": 0, "cancelled": cursor.rowcount}
             elif tier == "high":
                 cursor = conn.execute(
@@ -2233,7 +2265,7 @@ class TranslationQueue:
                     (project_name,)
                 )
                 conn.commit()
-                self._changed("update_project_priority")
+                self._changed("update_project_priority", project_name=project_name)
                 return {"updated": cursor.rowcount, "cancelled": 0}
             elif tier == "low":
                 cursor = conn.execute(
@@ -2248,7 +2280,7 @@ class TranslationQueue:
                     (project_name,)
                 )
                 conn.commit()
-                self._changed("update_project_priority")
+                self._changed("update_project_priority", project_name=project_name)
                 return {"updated": cursor.rowcount, "cancelled": 0}
             else:  # normal
                 cursor = conn.execute(
@@ -2266,7 +2298,7 @@ class TranslationQueue:
                     (project_name,)
                 )
                 conn.commit()
-                self._changed("update_project_priority")
+                self._changed("update_project_priority", project_name=project_name)
                 return {"updated": cursor.rowcount, "cancelled": 0}
 
 

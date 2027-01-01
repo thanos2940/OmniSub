@@ -711,10 +711,10 @@ def prioritize_queue_item(item_id: str):
 
 @router.get("/api/queue/{item_id}/logs")
 @router.get("/queue/{item_id}/logs")
-def get_queue_item_logs(item_id: str):
+def get_queue_item_logs(item_id: str, request: Request = None):
     queue = TranslationQueue()
     logs = queue.get_logs(item_id)
-    return {"logs": logs}
+    return conditional_json_response(request, {"logs": logs})
 
 
 class ContinueRequest(BaseModel):

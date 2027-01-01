@@ -1,7 +1,8 @@
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback } from 'react';
 import { Copy } from 'lucide-react';
 import { useToast } from '../../context/ToastContext';
 import { copyText } from '../../utils/clipboard';
+import { useIncrementalLogItems } from '../common/useIncrementalLogItems';
 import VirtualizedLogList from '../common/VirtualizedLogList';
 import { Button, Modal } from '../ui';
 
@@ -15,14 +16,13 @@ const lineClass = (line) => {
     return 'text-gray-300';
 };
 
+const buildItem = (text) => ({ text, className: lineClass(text) });
+
 // The execution log of one queue item.
 const QueueLogsModal = memo(function QueueLogsModal({ logs, onClose }) {
     const toast = useToast();
     const lines = logs?.lines || EMPTY_LINES;
-    const indexedLines = useMemo(
-        () => lines.map((text) => ({ text, className: lineClass(text) })),
-        [lines],
-    );
+    const indexedLines = useIncrementalLogItems(lines, buildItem);
     const copy = useCallback(async () => {
         if (await copyText(lines.join('\n'))) toast.info('Log copied.');
         else toast.error('Could not copy the log.');

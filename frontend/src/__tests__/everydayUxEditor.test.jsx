@@ -48,6 +48,7 @@ const open = async () => {
         </MemoryRouter>,
     );
     await screen.findByLabelText('Translation for cue 1');
+    await act(async () => {});   // the field can show before the effects of that render ran
 };
 const line = (n) => screen.getByLabelText(`Translation for cue ${n}`);
 const edit = (n, value) => fireEvent.change(line(n), { target: { value } });

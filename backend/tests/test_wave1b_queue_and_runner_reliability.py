@@ -232,9 +232,9 @@ class TestQueueVersioningAndUpsert:
         reasons = []
         orig_changed = q._changed
 
-        def spy_changed(reason: str) -> None:
+        def spy_changed(reason: str, **scope) -> None:
             reasons.append(reason)
-            orig_changed(reason)
+            orig_changed(reason, **scope)
 
         monkeypatch.setattr(q, "_changed", spy_changed)
 
@@ -590,3 +590,99 @@ class TestRunnerLocksAndQuotaTimeout:
         assert len(calls) == 1
         assert len(results) == 2
         assert all(r is not None and r["groups"][0]["name"] == "Gemini Models" for r in results)
+
+
+class TestQueueEventProjectScope:
+    """#608: every project-scoped queue mutation names its project; bulk ones stay global."""
+
+    @pytest.fixture
+    def scoped(self, tmp_path: Path, monkeypatch):
+        from utils import event_broadcaster
+        q = _fresh_queue(tmp_path / "scope.db")
+        calls = []
+        monkeypatch.setattr(
+            event_broadcaster, "queue_changed",
+            lambda reason, project_name=None, project_names=None: calls.append(
+                (reason, sorted({*(project_names or ()), *([project_name] if project_name else [])}))),
+        )
+        return q, calls
+
+    def test_item_mutations_name_the_project_of_the_item(self, scoped):
+        q, calls = scoped
+        item = q.enqueue("Show A", "S01E01", priority=PRIORITY_MANUAL)
+        assert calls == [("enqueue", ["Show A"])]
+        mutations = {
+            "update_status": lambda: q.update_status(item, status="pending"),
+            "claimed": lambda: q.claim_next(),
+            "repend": lambda: q.repend(item),
+            "postpone_item": lambda: q.postpone_item(item),
+            "continue_item": lambda: q.continue_item(item),
+            "prioritize": lambda: q.prioritize(item),
+            "hand_over": lambda: q.hand_over(item, "agent", "note"),
+            "stop_item": lambda: q.stop_item(item),
+            "retry_now": lambda: q.retry_now(item),
+            "cancel": lambda: q.cancel(item),
+            "update_project_priority": lambda: q.update_project_priority("Show A", "high"),
+            "delete_item": lambda: q.delete_item(item),
+        }
+        for reason, mutate in mutations.items():
+            calls.clear()
+            mutate()
+            assert calls == [(reason, ["Show A"])], reason
+        assert q.get_item(item) is None
+
+    def test_cancel_many_without_returning_in_sqlite_reports_every_project(self, scoped, monkeypatch):
+        import types
+        from utils import translation_queue as tq
+        q, calls = scoped
+        ids = [q.enqueue(show, "S01E01", priority=PRIORITY_MANUAL) for show in ("Show A", "Show B")]
+        calls.clear()
+        old = types.SimpleNamespace(**{**vars(tq.sqlite3), "sqlite_version_info": (3, 31, 1)})
+        monkeypatch.setattr(tq, "sqlite3", old)
+        assert q.cancel_many(ids) == 2
+        assert calls == [("cancel", [])]
+        assert all(q.get_item(i)["status"] == "cancelled" for i in ids)
+
+    def test_continue_without_boost_names_the_project(self, scoped):
+        q, calls = scoped
+        item = q.enqueue("Show A", "S01E01", priority=PRIORITY_BACKLOG)
+        calls.clear()
+        assert q.continue_item(item, boost_priority=False) is True
+        assert calls == [("continue_item", ["Show A"])]
+        assert q.get_item(item)["priority"] == PRIORITY_BACKLOG
+
+    def test_batch_mutations_name_every_project(self, scoped):
+        q, calls = scoped
+        ids = q.enqueue_many([
+            {"project_name": "Show B", "episode_name": "S01E01", "priority": PRIORITY_BACKLOG},
+            {"project_name": "Show A", "episode_name": "S01E01", "priority": PRIORITY_BACKLOG},
+            {"project_name": "Show A", "episode_name": "S01E02", "priority": PRIORITY_BACKLOG},
+        ])
+        assert len(q.claim_backlog_window()) == 3
+        assert q.cancel_many(ids) == 3
+        assert calls == [(reason, ["Show A", "Show B"]) for reason in ("enqueue_many", "claim_backlog_window", "cancel")]
+        calls.clear()
+        assert q.claim_backlog_window() == []   # nothing claimed, nothing changed
+        assert calls == []
+
+    def test_bulk_mutations_stay_global(self, scoped):
+        q, calls = scoped
+        q.enqueue("Show A", "S01E01", priority=PRIORITY_MANUAL, options={"engine": "agent"})
+        calls.clear()
+        q.release_agent_items()
+        q.unpause_daily_limit_items()
+        q.reset_orphaned_running()
+        q.cancel_all()
+        q.clear()
+        assert calls == [(reason, []) for reason in (
+            "release_agent_items", "unpause_daily_limit_items", "reset_orphaned_running", "cancel_all", "clear")]
+
+    def test_an_unknown_id_is_global_and_a_log_write_sends_nothing(self, scoped):
+        q, calls = scoped
+        assert q.cancel("nope") is False
+        assert calls == [("cancel", [])]
+        item = q.enqueue("Show A", "S01E01", priority=PRIORITY_MANUAL)
+        calls.clear()
+        q.update_status(item, logs=["line"])
+        assert calls == []
+        assert q.get_logs(item) == ["line"]

@@ -7,6 +7,7 @@ import ModelCombobox from '../ModelCombobox';
 import { cx, errorText, FieldGrid, Notice, NumberInput, Disclosure, Divider } from './parts';
 import GeminiKeyField from './GeminiKeyField';
 import ModelEngineSettings from './ModelEngineSettings';
+import useInDocker from './useInDocker';
 
 const ENGINES = [
     { id: 'antigravity', label: 'Antigravity', command: 'agy', hint: 'Default. Models from `agy models`.' },
@@ -342,16 +343,13 @@ function changeNotice(before, after, autostart) {
 }
 
 // Who translates: the first engine and what the other one does. Everything else on this page follows from it.
-function WhoTranslates({ settings, onChange, saved, runner, hasKey }) {
+function WhoTranslates({ settings, onChange, saved, runner, hasKey, status }) {
     const first = settings.translation_engine || 'model';
     const second = settings.second_engine || 'refused';
     const other = otherOf(first);
     const agyFound = runner.info?.engines ? !!runner.info.engines[runner.form.engine || 'antigravity'] : undefined;
     // The Docker image has no agent CLI: there the option cannot work, so it is shown as such and cannot be picked.
-    const [inDocker, setInDocker] = useState(false);
-    useEffect(() => {
-        api.getSystemStatus().then(res => setInDocker(res.data?.supervisor === 'docker')).catch(() => {});
-    }, []);
+    const inDocker = useInDocker(status);
     const unavailable = (id) => id === 'agent' && inDocker && agyFound === false && first !== 'agent';
     const before = { first: saved.translation_engine || 'model', second: saved.second_engine || 'refused' };
     const changed = before.first !== first || before.second !== second;
@@ -450,7 +448,7 @@ function TranslationStyleCard({ settings, onChange }) {
     );
 }
 
-export default function TranslationSection({ settings, onChange, runner, saved = settings }) {
+export default function TranslationSection({ settings, onChange, runner, saved = settings, status }) {
     const first = settings.translation_engine || 'model';
     const second = settings.second_engine || 'refused';
     // One state for the whole page: saving or removing the key below also updates Who translates above.
@@ -491,7 +489,7 @@ export default function TranslationSection({ settings, onChange, runner, saved =
 
     return (
         <div className="space-y-5">
-            <WhoTranslates settings={settings} onChange={onChange} saved={saved} runner={runner} hasKey={hasKey} />
+            <WhoTranslates settings={settings} onChange={onChange} saved={saved} runner={runner} hasKey={hasKey} status={status} />
             {takesEpisodes('agent', first, second) && (
                 <Notice tone="info">
                     The agent CLI runner works through the queue in lanes. <Link to="/activity" className="font-medium underline">Activity</Link> shows

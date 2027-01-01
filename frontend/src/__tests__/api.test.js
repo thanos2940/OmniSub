@@ -124,6 +124,22 @@ describe('api', () => {
         expect(axios.get.mock.calls[1][1].validateStatus(304)).toBe(true);
     });
 
+    it.each([
+        ['getJob', ['j1'], /\/jobs\/j1$/],
+        ['getQueueItemLogs', [7], /\/api\/queue\/7\/logs$/],
+        ['getDashboard', [], /\/api\/dashboard$/],
+    ])('%s forwards an optional AbortSignal and ETag and accepts a 304 (#636)', async (name, args, url) => {
+        await api[name](...args);
+        expect(axios.get.mock.calls[0][0]).toMatch(url);
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+
+        const { signal } = new AbortController();
+        await api[name](...args, signal, 'W/"1"');
+        expect(axios.get.mock.calls[1][1]).toMatchObject({ signal, headers: { 'If-None-Match': 'W/"1"' } });
+        expect(axios.get.mock.calls[1][1].validateStatus(304)).toBe(true);
+        expect(axios.get.mock.calls[1][1].validateStatus(404)).toBe(false);
+    });
+
     it('getQueue omits active_only by default and sends active_only: true when enabled', async () => {
         const controller = new AbortController();
         await api.getQueue(false, 'ShowA', controller.signal);

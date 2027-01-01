@@ -71,8 +71,10 @@ function computeWindow(scrollTop, effectiveViewport, offsets, count, overscan) {
     };
 }
 
+// `layoutKey` changes when other rows are listed or their order changes; without it every new `items` array counts.
 export function useVirtualRows({
     items,
+    layoutKey = items,
     scrollRef,
     tbodyRef,
     estimatedRowHeight = DEFAULT_ESTIMATED_ROW_HEIGHT,
@@ -106,26 +108,31 @@ export function useVirtualRows({
         return () => observer.disconnect();
     }, [scrollRef]);
 
-    // Build prefix-sum offsets in one pass; only rebuilds when items, estimate, or measured heights change.
+    const itemsRef = useRef(items);
+    itemsRef.current = items;
+    const itemCount = items.length;
+
+    // Build prefix-sum offsets in one pass; only rebuilds when the listed rows, the estimate, or measured heights change.
     const offsets = useMemo(() => {
         void measureVersion;
-        const count = items.length;
-        const arr = new Float64Array(count + 1);
+        void layoutKey;
+        const rows = itemsRef.current;
+        const arr = new Float64Array(itemCount + 1);
         const heightsMap = measuredHeightsRef.current;
-        for (let i = 0; i < count; i++) {
-            const uid = items[i].term?._uid;
+        for (let i = 0; i < itemCount; i++) {
+            const uid = rows[i].term?._uid;
             const h = (uid != null ? heightsMap.get(uid) : undefined) ?? estimatedRowHeight;
             arr[i + 1] = arr[i] + h;
         }
         return arr;
-    }, [items, estimatedRowHeight, measureVersion]);
+    }, [layoutKey, itemCount, estimatedRowHeight, measureVersion]);
 
     const effectiveViewport = viewportHeight > 0 ? viewportHeight : defaultViewportHeight;
 
     const offsetsRef = useRef(offsets);
     offsetsRef.current = offsets;
-    const countRef = useRef(items.length);
-    countRef.current = items.length;
+    const countRef = useRef(itemCount);
+    countRef.current = itemCount;
     const effectiveViewportRef = useRef(effectiveViewport);
     effectiveViewportRef.current = effectiveViewport;
     const overscanRef = useRef(overscan);
@@ -144,10 +151,10 @@ export function useVirtualRows({
             scrollTopRef.current,
             effectiveViewport,
             offsets,
-            items.length,
+            itemCount,
             overscan
         );
-    }, [offsets, items.length, effectiveViewport, overscan, windowTick]);
+    }, [offsets, itemCount, effectiveViewport, overscan, windowTick]);
 
     const lastRangeRef = useRef({ startIndex, endIndex });
     lastRangeRef.current = { startIndex, endIndex };

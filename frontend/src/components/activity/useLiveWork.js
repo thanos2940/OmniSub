@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import { api } from '../../api';
 import { useJobActions, useJobSelector } from '../../context/JobContext';
 import { useToast } from '../../context/ToastContext';
+import { createEtagCache } from '../../utils/etagCache';
 import { backgroundJobs, jobTitle, liveQueueRows } from './liveWork';
 
 const errorText = (err) => err?.response?.data?.detail || err?.response?.data?.message || err?.message || 'unknown error';
@@ -78,18 +79,21 @@ const summaryEqual = (a, b) => {
 // The log of one background job for QueueLogsModal: `logs` is { title, lines }, null while closed.
 export function useJobLogs() {
     const [logs, setLogs] = useState(null);
+    const [answers] = useState(createEtagCache);
 
     // The snapshot carries the last 50 log lines; the job itself has them all.
     const showLogs = useCallback(async (job) => {
         const title = jobTitle(job);
         setLogs({ title, lines: job.logs || [] });
         try {
-            const res = await api.getJob(job.id);
-            if (Array.isArray(res.data?.logs)) setLogs({ title, lines: res.data.logs });
+            const data = await answers.fetch(job.id, etag => (
+                etag ? api.getJob(job.id, undefined, etag) : api.getJob(job.id)
+            ));
+            if (Array.isArray(data?.logs)) setLogs({ title, lines: data.logs });
         } catch {
             // keep the lines the snapshot had
         }
-    }, []);
+    }, [answers]);
 
     const closeLogs = useCallback(() => setLogs(null), []);
 

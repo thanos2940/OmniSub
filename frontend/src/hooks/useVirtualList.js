@@ -81,26 +81,36 @@ export function useVirtualList({
     const [measureVersion, setMeasureVersion] = useState(0);
     const [windowTick, setWindowTick] = useState(0);
 
-    // Build prefix-sum offsets and a key -> visibleIndex lookup in one pass.
-    // When callers pass `keysVersion`, rebuild only on structural key changes
+    // The keys and the key -> visibleIndex lookup depend on the structure of the list
+    // only, so a row that changes height leaves them (and what consumers derive from
+    // `keyToIndex`) alone. When callers pass `keysVersion`, rebuild only on structural key changes
     // rather than `getItemKey` identity changes; when omitted, remain backwards
     // compatible by tracking `getItemKey`.
     const keyDep = keysVersion !== undefined ? keysVersion : getItemKey;
-    const { offsets, keyToIndex } = useMemo(() => {
-        void measureVersion;
+    const { keys, keyToIndex } = useMemo(() => {
         void keyDep;
-        const arr = new Float64Array(count + 1);
+        const list = new Array(count);
         const map = new Map();
-        const heights = heightsRef.current;
         const resolveKey = getItemKeyRef.current;
         for (let i = 0; i < count; i++) {
             const key = resolveKey(i);
+            list[i] = key;
             map.set(key, i);
-            const h = heights.get(key);
+        }
+        return { keys: list, keyToIndex: map };
+    }, [count, keyDep]);
+
+    // Prefix-sum offsets from the measured heights.
+    const offsets = useMemo(() => {
+        void measureVersion;
+        const arr = new Float64Array(count + 1);
+        const heights = heightsRef.current;
+        for (let i = 0; i < count; i++) {
+            const h = heights.get(keys[i]);
             arr[i + 1] = arr[i] + (h != null && h > 0 ? h : estimateSize);
         }
-        return { offsets: arr, keyToIndex: map };
-    }, [count, keyDep, estimateSize, measureVersion]);
+        return arr;
+    }, [keys, count, estimateSize, measureVersion]);
 
     const offsetsRef = useRef(offsets);
     offsetsRef.current = offsets;
@@ -259,6 +269,9 @@ export function useVirtualList({
             keyToEl.set(key, element);
             elToKey.set(element, key);
             observer?.observe(element);
+            // The observer reports every new row once, after layout: reading the height here
+            // would force a layout per row during the commit and a second commit after it.
+            if (typeof ResizeObserver === 'function') return;
             const measured = element.getBoundingClientRect?.().height ?? 0;
             if (measured > 0) {
                 const heights = heightsRef.current;
@@ -282,7 +295,9 @@ export function useVirtualList({
 
         scrollTopRef.current = nextScrollTop;
         viewportHeightRef.current = nextViewportHeight;
-        updateListOffset();
+        // Where the list starts only moves with the layout, not with the scroll position. A
+        // container that was just laid out (mounted late) shows up as a new viewport height.
+        if (nextViewportHeight !== prevViewportHeight) updateListOffset();
 
         const { overscan: ov, fallbackCount: fb } = paramsRef.current;
         const nextRange = computeRange(

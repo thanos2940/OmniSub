@@ -23,6 +23,24 @@ const getLangCode = (langName) => LANG_MAP[langName] || "en";
 
 const isTranslatableLine = (item) => item.translatable !== false && item._ass?.translatable !== false;
 
+const isMissingLine = (item) => !item.translated && isTranslatableLine(item);
+
+// The cues in which `data` differs from `from`, when it came from it by edits of one cue each; null otherwise.
+// React may batch a few edits into one render, so the patches are followed back.
+const MAX_PATCH_STEPS = 16;
+const patchedCues = (patches, data, from) => {
+    const indices = [];
+    let at = data;
+    for (let step = 0; step < MAX_PATCH_STEPS; step++) {
+        const patch = at ? patches.get(at) : undefined;
+        if (!patch) return null;
+        if (!indices.includes(patch.index)) indices.push(patch.index);
+        if (patch.base === from) return indices;
+        at = patch.base;
+    }
+    return null;
+};
+
 const COMPLETED_JOB_TYPES = [
     'translate_episode',
     'batch_translate',
@@ -283,8 +301,16 @@ const EpisodeView = () => {
         primaryLangCode: null,
         map: new WeakMap(),
     });
+    // Which cue a new `data` array differs in from the one it was made of: array -> { base, index }.
+    const cuePatchesRef = React.useRef(new WeakMap());
+    const projectionRef = React.useRef(null);   // the last projection, which an edit of one cue continues
 
-    const { editorData, hasTranslation, missingLines } = useMemo(() => {
+    const { editorData, editorChange, hasTranslation, missingLines } = useMemo(() => {
+        const previous = projectionRef.current;
+        const sameView = previous !== null
+            && previous.activeLangCode === activeLangCode
+            && previous.primaryLangCode === primaryLangCode;
+        if (sameView && previous.data === data) return previous;
         if (
             projectionCacheRef.current.activeLangCode !== activeLangCode ||
             projectionCacheRef.current.primaryLangCode !== primaryLangCode
@@ -297,36 +323,60 @@ const EpisodeView = () => {
         }
         const cache = projectionCacheRef.current.map;
         const source = data || [];
-        const projectedList = new Array(source.length);
-        let has = false;
-        let missing = 0;
-        for (let i = 0; i < source.length; i++) {
-            const item = source[i];
+        const project = (item) => {
             const resolvedText = item.translations?.[activeLangCode] || (activeLangCode === primaryLangCode ? item.translated : '') || '';
-            let projectedItem;
-            if (item.translated === resolvedText) {
-                projectedItem = item;
-            } else {
-                const cached = cache.get(item);
-                if (cached && cached.translated === resolvedText) {
-                    projectedItem = cached;
-                } else {
-                    projectedItem = {
-                        ...item,
-                        translated: resolvedText
-                    };
-                    cache.set(item, projectedItem);
-                }
+            if (item.translated === resolvedText) return item;
+            const cached = cache.get(item);
+            if (cached && cached.translated === resolvedText) return cached;
+            const projectedItem = { ...item, translated: resolvedText };
+            cache.set(item, projectedItem);
+            return projectedItem;
+        };
+        const remember = (projectedList, translatedCount, missingCount, change) => {
+            projectionRef.current = {
+                data,
+                activeLangCode,
+                primaryLangCode,
+                editorData: projectedList,
+                editorChange: change,   // tells EditorView where to look, so it does not compare every cue
+                translatedCount,
+                hasTranslation: translatedCount > 0,
+                missingLines: missingCount,
+            };
+            return projectionRef.current;
+        };
+
+        // Typing changes one cue at a time: project that one and adjust the counts.
+        const indices = sameView ? patchedCues(cuePatchesRef.current, data, previous.data) : null;
+        if (indices) {
+            const projectedList = previous.editorData.slice();
+            let { translatedCount, missingLines: missingCount } = previous;
+            for (const i of indices) {
+                const before = projectedList[i];
+                const after = project(source[i]);
+                projectedList[i] = after;
+                translatedCount += (after.translated ? 1 : 0) - (before.translated ? 1 : 0);
+                missingCount += (isMissingLine(after) ? 1 : 0) - (isMissingLine(before) ? 1 : 0);
             }
-            projectedList[i] = projectedItem;
-            if (projectedItem.translated) {
-                has = true;
-            } else if (isTranslatableLine(projectedItem)) {
-                missing++;
-            }
+            return remember(projectedList, translatedCount, missingCount,
+                { base: previous.editorData, data: projectedList, indices });
         }
-        return { editorData: projectedList, hasTranslation: has, missingLines: missing };
+
+        // Everything else (a load, another language, a shift of many lines) projects every cue.
+        const projectedList = new Array(source.length);
+        let translatedCount = 0;
+        let missingCount = 0;
+        for (let i = 0; i < source.length; i++) {
+            const projectedItem = project(source[i]);
+            projectedList[i] = projectedItem;
+            if (projectedItem.translated) translatedCount++;
+            else if (isMissingLine(projectedItem)) missingCount++;
+        }
+        return remember(projectedList, translatedCount, missingCount, null);
     }, [data, activeLangCode, primaryLangCode]);
+
+    // Once projected, a patch is no longer needed; kept, it would hold on to every earlier version of the episode.
+    useEffect(() => { if (data) cuePatchesRef.current.delete(data); }, [data]);
 
     // The latest values the stable handlers below read (they must not change identity on every render,
     // or every memoised SubtitleRow re-renders on each keystroke).
@@ -416,6 +466,7 @@ const EpisodeView = () => {
             if (!changed) return prev;
             const next = prev.slice();
             next[cueIndex] = mapped;
+            cuePatchesRef.current.set(next, { base: prev, index: cueIndex });
             return next;
         });
         setDirty(true);
@@ -735,15 +786,19 @@ const EpisodeView = () => {
             const res = await api.retranslateLine(projectName, episodeName, idx, selectedLang && selectedLang !== primaryLang ? selectedLang : null);
             const text = res.data?.translated ?? '';
             if (res.data?.etag) etagRef.current = res.data.etag;
-            setData(prev => prev.map((item, i) => {
-                if (i !== idx) return item;
-                const next = { ...item, translations: { ...(item.translations || {}), [activeLangCode]: text } };
+            setData(prev => {
+                const item = prev[idx];
+                if (!item) return prev;
+                const cue = { ...item, translations: { ...(item.translations || {}), [activeLangCode]: text } };
                 if (activeLangCode === primaryLangCode) {
-                    next.translated = text;
-                    next.previous_translated = res.data?.previous_translated ?? item.previous_translated;
+                    cue.translated = text;
+                    cue.previous_translated = res.data?.previous_translated ?? item.previous_translated;
                 }
+                const next = prev.slice();
+                next[idx] = cue;
+                cuePatchesRef.current.set(next, { base: prev, index: idx });
                 return next;
-            }));
+            });
             toast.success(`Line ${idx + 1} translated again. Revert brings the old text back.`);
         } catch (err) {
             console.error('Failed to retranslate line', err);
@@ -909,6 +964,7 @@ const EpisodeView = () => {
             <div className="min-h-0 flex-1 overflow-hidden">
                 <EditorView
                     data={editorData}
+                    dataChange={editorChange}
                     glossary={glossary}
                     project={project}
                     projectName={projectName}

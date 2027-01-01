@@ -2648,3 +2648,24 @@ class TestSubmissionConcurrency:
         assert wall < 1.5, f"Expected near-O(1) submission overlap across 4 shows, got {wall:.3f}s (peak={state['peak']})"
 
 
+
+
+class TestRunnerEventProjects:
+    """#608: ``agent_runner`` events name the shows of the episodes in hand."""
+
+    def test_transition_sends_the_projects_in_hand(self, tmp_path, monkeypatch):
+        runner = _runner(tmp_path)
+        events = _record_events(monkeypatch)
+
+        runner._transition("idle", "nothing to do")
+        runner.held = {"t1": "Show A"}
+        runner.lanes = {0: {"task": "t1", "project": "Show A"}, 1: {"task": None, "project": None}}
+        runner._transition("running", "")
+        runner.lanes[1] = {"task": "t2", "project": "Show B"}
+        runner._transition("stopping", "")
+
+        assert [data for kind, data in events if kind == "agent_runner"] == [
+            {"status": "idle", "message": "nothing to do", "project_names": []},
+            {"status": "running", "message": "", "project_names": ["Show A"], "project_name": "Show A"},
+            {"status": "stopping", "message": "", "project_names": ["Show A", "Show B"]},
+        ]

@@ -5,6 +5,12 @@ export const STATE_ORDER = [
     'done', 'has_greek', 'skipped', 'no_source', 'failed', 'superseded', 'gone',
 ];
 
+// What the server sends after items or loops changed (at most twice a second; it names the item when it is about one).
+export const AUTOPILOT_EVENTS = ['autopilot_updated'];
+// With those events arriving over the WebSocket, the timers are only a safety net.
+export const WS_ACTIVE_INTERVAL_MS = 30000;
+export const WS_IDLE_INTERVAL_MS = 60000;
+
 export const ACTIVE_STATES = ['waiting', 'checking', 'extracting', 'translating'];
 
 // The language the Autopilot makes subtitles in (GET /api/autopilot/status → language.name). The stored state

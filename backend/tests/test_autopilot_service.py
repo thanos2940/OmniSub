@@ -828,3 +828,59 @@ async def test_poll_now_and_reconcile_now_lazily_assign_and_share_locks_before_s
 
 
 
+
+
+# --- autopilot_updated events (#628) --------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_actions_pipeline_events_and_loop_changes_are_announced(env, monkeypatch):
+    from utils import event_broadcaster
+    calls = []
+    monkeypatch.setattr(event_broadcaster, "autopilot_changed", lambda reason, item_id=None: calls.append((reason, item_id)))
+
+    it = env.item()
+    calls.clear()
+    env.svc.check_now(it["id"])
+    env.svc.skip_item(it["id"])
+    env.svc.retry_item(it["id"])
+    assert calls == [("waiting", it["id"]), ("skipped", it["id"]), ("waiting", it["id"])]
+
+    calls.clear()
+    await env.svc.on_event("no_source", it)
+    assert calls == [("no_source", it["id"])]
+
+    calls.clear()
+    for _ in range(3):   # an unchanged loop status is not news
+        await env.svc.run_loop_once("poll")
+    assert calls == [("loop_poll", None)]
+
+    async def boom():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(env.svc, "_poll_tick", boom)
+    for _ in range(2):
+        assert await env.svc.run_loop_once("poll") is False
+    assert calls == [("loop_poll", None)] * 2
+
+
+def test_store_and_service_events_reach_the_broadcaster_in_one_burst(env, monkeypatch):
+    import time
+    from utils import event_broadcaster
+    monkeypatch.setattr(event_broadcaster, "_AUTOPILOT_EVENT_GAP", 0.3)
+    with event_broadcaster._autopilot_lock:
+        if event_broadcaster._autopilot_timer is not None:
+            event_broadcaster._autopilot_timer.cancel()
+            event_broadcaster._autopilot_timer = None
+        event_broadcaster._autopilot_last = 0.0
+        event_broadcaster._autopilot_items.clear()
+        event_broadcaster._autopilot_global = False
+    events = []
+    monkeypatch.setattr(event_broadcaster, "broadcast_event", lambda kind, data=None: events.append((kind, data)))
+    it = env.item()
+    for state in ("checking", "extracting", "translating", "done"):
+        env.store.transition(it["id"], state)
+    deadline = time.time() + 3
+    while len(events) < 2 and time.time() < deadline:
+        time.sleep(0.01)
+    assert events == [("autopilot_updated", {"reason": "detected", "item_id": it["id"]}),
+                      ("autopilot_updated", {"reason": "done", "item_id": it["id"]})]

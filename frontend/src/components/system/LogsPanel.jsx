@@ -3,6 +3,7 @@ import { Download, RefreshCw, ScrollText, Search } from 'lucide-react';
 import { api, saveBlob } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { usePoll } from '../../hooks/usePoll';
+import { useIncrementalLogItems } from '../common/useIncrementalLogItems';
 import VirtualizedLogList from '../common/VirtualizedLogList';
 import { Button, Card, EmptyState, Field, INPUT, Spinner, Toggle } from '../ui';
 import { formatBytes } from './systemFormat';
@@ -21,6 +22,8 @@ const lineClass = (line) => {
     if (/\bWARN(ING)?\b/.test(line)) return 'text-amber-600 dark:text-amber-400';
     return 'text-gray-800 dark:text-gray-200';
 };
+
+const buildItem = (text) => ({ text, lower: text.toLowerCase(), className: lineClass(text) });
 
 export default function LogsPanel() {
     const toast = useToast();
@@ -143,15 +146,7 @@ export default function LogsPanel() {
         refresh();
     }, [refresh]);
 
-    const rawLines = data?.lines;
-    const indexedLines = useMemo(() => {
-        if (!rawLines || rawLines.length === 0) return [];
-        return rawLines.map((text) => ({
-            text,
-            lower: text.toLowerCase(),
-            className: lineClass(text),
-        }));
-    }, [rawLines]);
+    const indexedLines = useIncrementalLogItems(data?.lines, buildItem);
 
     const deferredFilter = useDeferredValue(filter);
     const shown = useMemo(() => {

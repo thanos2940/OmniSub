@@ -6,6 +6,7 @@ import { Button, Card, Notice, OverflowMenu, ProgressBar, Stat, StatusChip } fro
 import useRunnerStatus, { describeRunner, ENGINE_LABEL } from '../activity/useRunnerStatus';
 import { fmtMinutes, fmtRate, fmtTime } from '../activity/runnerFormat';
 import { workLabel } from '../../utils/formatters';
+import { useIncrementalLogItems } from '../common/useIncrementalLogItems';
 import VirtualizedLogList from '../common/VirtualizedLogList';
 
 const LOG_STYLE = {
@@ -54,6 +55,10 @@ function findLastError(log) {
     return null;
 }
 
+const buildLogItem = (e) => ({ ...e, className: LOG_STYLE[e.level] || LOG_STYLE.info });
+const isSameEntry = (a, b) => a === b
+    || (a.seq === b.seq && a.level === b.level && a.t === b.t && a.text === b.text);
+
 const renderLogEntry = (e) => <><span className="text-gray-400">{e.t}</span> {e.text}</>;
 
 const NEAR_END_PX = 80;
@@ -63,7 +68,7 @@ const isNearEnd = (box) => box.scrollHeight - box.scrollTop - box.clientHeight <
 function RunnerLog({ log }) {
     const box = useRef(null);
     const following = useRef(false);
-    const items = useMemo(() => log.map(e => ({ ...e, className: LOG_STYLE[e.level] || LOG_STYLE.info })), [log]);
+    const items = useIncrementalLogItems(log, buildLogItem, isSameEntry);
 
     useEffect(() => {
         const el = box.current;

@@ -8,6 +8,7 @@ vi.mock('../components/project/QualityTools', () => ({ default: () => null }));
 
 import { api } from '../api';
 import ProjectSettingsModal from '../components/ProjectSettingsModal';
+import { getCachedLibraryProjects, invalidateLibraryCache, seedLibraryCache } from '../utils/libraryCache';
 
 const project = { name: 'Show', target_language: 'Greek', target_languages: ['Greek'], parent_project: 'Universe 1', settings: {} };
 
@@ -15,6 +16,7 @@ describe('ProjectSettingsModal universe options', () => {
     let reads;
     beforeEach(() => {
         reads = 0;
+        invalidateLibraryCache();
         // Titles that count every look at their name or type.
         const title = (name, type) => ({ get name() { reads += 1; return name; }, get type() { reads += 1; return type; } });
         api.getLibrary.mockResolvedValue({ data: {
@@ -53,5 +55,17 @@ describe('ProjectSettingsModal universe options', () => {
         const options = screen.getByLabelText('Part of').querySelectorAll('option');
         expect(options).toHaveLength(1);
         expect(options[0]).toHaveTextContent('No universe: this title stands alone');
+    });
+});
+
+describe('ProjectSettingsModal and the shared library list (#639)', () => {
+    it('uses the list another page already loaded, and has it read again after saving', async () => {
+        api.getLibrary.mockReset();
+        seedLibraryCache({ universes: [{ name: 'Seeded universe', type: 'parent' }], series: [{ name: 'Seeded show' }] }, 'W/"1"');
+        render(<ProjectSettingsModal isOpen project={{ ...project, parent_project: null }} onClose={vi.fn()} onSave={vi.fn(async () => true)} />);
+        await waitFor(() => expect(screen.getByLabelText('Part of').querySelectorAll('option')).toHaveLength(3));
+        expect(api.getLibrary).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+        await waitFor(() => expect(getCachedLibraryProjects().projects).toBeNull());
     });
 });

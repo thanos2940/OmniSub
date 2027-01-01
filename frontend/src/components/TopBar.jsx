@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { LayoutGrid, Lock, Unlock, Menu, Search, X } from 'lucide-react';
 import { api } from '../api';
+import { useWsConnected } from '../context/JobContext';
 import { usePoll } from '../hooks/usePoll';
 import ActivityIndicator from './activity/ActivityIndicator';
 import { CountBadge } from './ui';
@@ -9,6 +10,9 @@ import { CountBadge } from './ui';
 // What can change the number of lines to review. Not queue_updated: it comes twice a second while the queue works, and a
 // finished translation sends its own review_updated.
 const REVIEW_EVENTS = ['agent_submission', 'task_completed', 'review_updated', 'sync_completed'];
+
+const REVIEW_COUNT_POLL_MS = 60 * 1000;          // without a WebSocket; with one, the events above are enough
+const UPDATE_STATUS_POLL_MS = 15 * 60 * 1000;    // the server itself looks for updates every few hours
 
 const linkClass = ({ isActive }) => [
     'relative inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',
@@ -19,6 +23,7 @@ const linkClass = ({ isActive }) => [
 
 const TopBar = () => {
     const location = useLocation();
+    const wsConnected = useWsConnected();
     const [menuOpen, setMenuOpen] = useState(false);
     const [reviewCount, setReviewCount] = useState(0);
     const [authEnabled, setAuthEnabled] = useState(true); // assume secured until checked, to avoid a flash
@@ -34,7 +39,25 @@ const TopBar = () => {
         if (res.headers?.etag) reviewCountEtagRef.current = res.headers.etag;
         setReviewCount(res.data?.count || 0);
     }, []);
-    usePoll(fetchCount, { intervalMs: 60000, refreshOn: REVIEW_EVENTS });
+    const { refresh: refreshCount } = usePoll(fetchCount, {
+        intervalMs: wsConnected ? null : REVIEW_COUNT_POLL_MS,
+        refreshOn: REVIEW_EVENTS,
+    });
+
+    // Events sent while the WebSocket was down are lost: read the count once when it is back.
+    const wsSeenRef = useRef(false);
+    const wsDroppedRef = useRef(false);
+    useEffect(() => {
+        if (!wsConnected) {
+            wsDroppedRef.current = wsSeenRef.current;
+            return;
+        }
+        wsSeenRef.current = true;
+        if (wsDroppedRef.current) {
+            wsDroppedRef.current = false;
+            refreshCount();
+        }
+    }, [wsConnected, refreshCount]);
 
     const updateStatusEtagRef = useRef(null);
 
@@ -44,7 +67,7 @@ const TopBar = () => {
         if (res.headers?.etag) updateStatusEtagRef.current = res.headers.etag;
         setUpdateAvailable(!!res.data?.update_available);
     }, []);
-    usePoll(checkUpdates, { intervalMs: 60000 });
+    usePoll(checkUpdates, { intervalMs: UPDATE_STATUS_POLL_MS });
 
     useEffect(() => {
         api.getAuthStatus()

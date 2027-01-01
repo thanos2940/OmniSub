@@ -393,3 +393,84 @@ describe('ActivityPage and Autopilot render-churn isolation', () => {
         expect(screen.queryByRole('dialog', { name: 'Waiting Show S01E01' })).not.toBeInTheDocument();
     });
 });
+
+describe('Autopilot changes announced over the WebSocket (#628)', () => {
+    const list = (n, over = {}) => ({
+        status: 200, headers: { etag: `W/"items-${n}"` },
+        data: {
+            items: Array.from({ length: 50 }, (_, i) => makeItem({
+                id: `i${i}`, title: `Show ${i}`, ...(i === 0 ? { updated_at: `2026-12-22T10:05:${10 + n}Z`, attempts: n, ...over } : {}),
+            })),
+            total: 50,
+        },
+    });
+    const send = (data) => act(() => {
+        window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type: 'autopilot_updated', data } }));
+    });
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-22T10:10:00Z'));
+        vi.resetAllMocks();
+        resetProfilerCounts();
+    });
+    afterEach(() => vi.useRealTimers());
+
+    it('renders only the row that changed: 10 rows for 10 updates of one of 50 items', async () => {
+        let n = 0;
+        api.getAutopilotItems.mockImplementation(async () => { n += 1; return list(n); });
+        render(<ItemsTable state="" onStateChange={vi.fn()} toast={toast} />);
+        await tick(0);
+        resetProfilerCounts();
+        for (let i = 0; i < 10; i += 1) {
+            send({ item_id: 'i0', reason: 'transition' });
+            await tick(1100);
+        }
+        expect(n).toBe(11);
+        expect(profilerCounts.nonWaitingRows).toBe(10);
+    });
+
+    it('sends at most 6 requests in a minute with an active item open', async () => {
+        const active = makeItem({ state: 'translating' });
+        api.getAutopilotItems.mockResolvedValue({ status: 200, headers: {}, data: { items: [active], total: 1 } });
+        api.getAutopilotItem.mockResolvedValue({ status: 200, headers: {}, data: active });
+        api.getAutopilotStatus.mockResolvedValue({ status: 200, headers: {}, data: { enabled: true, running: true, counts: { translating: 1 } } });
+        api.getQueue.mockResolvedValue({ status: 200, data: { items: [] } });
+        api.getAgentRunner.mockResolvedValue({ status: 200, data: { lanes: [], log: [] } });
+        mockJobsValue = makeJobsContext();
+        render(<MemoryRouter initialEntries={['/activity?tab=autopilot']}><ActivityPage /></MemoryRouter>);
+        await tick(0);
+        fireEvent.click(screen.getByText('Severance S01E01'));
+        await tick(0);
+        const calls = [api.getAutopilotItems, api.getAutopilotItem, api.getAutopilotStatus];
+        calls.forEach(c => { expect(c).toHaveBeenCalled(); c.mockClear(); });
+        await tick(60000);
+        const total = calls.reduce((sum, c) => sum + c.mock.calls.length, 0);
+        expect(total).toBeGreaterThan(0);
+        expect(total).toBeLessThanOrEqual(6);
+
+        // An event refreshes the status and the table too.
+        calls.forEach(c => c.mockClear());
+        send({ item_id: 'item-1' });
+        await tick(0);
+        calls.forEach(c => expect(c).toHaveBeenCalledTimes(1));
+    });
+
+    it('refreshes the open item only for an event about it, or about no single item', async () => {
+        const item = makeItem();
+        api.getAutopilotItems.mockResolvedValue({ status: 200, headers: {}, data: { items: [item], total: 1 } });
+        api.getAutopilotItem.mockResolvedValue({ status: 200, headers: {}, data: item });
+        render(<ItemsTable state="" onStateChange={vi.fn()} toast={toast} />);
+        await tick(0);
+        fireEvent.click(screen.getByText('Severance S01E01'));
+        await tick(1100);
+        for (const [data, requests] of [[{ item_id: 'other' }, 0], [{ item_id: 'item-1' }, 1], [{ reason: 'prune' }, 1]]) {
+            api.getAutopilotItem.mockClear();
+            api.getAutopilotItems.mockClear();
+            send(data);
+            await tick(1100);
+            expect(api.getAutopilotItem).toHaveBeenCalledTimes(requests);
+            expect(api.getAutopilotItems).toHaveBeenCalledTimes(1);
+        }
+    });
+});

@@ -4,6 +4,7 @@ import { Film, Layers, Link2, Search, Tv, Unlink } from 'lucide-react';
 import { api } from '../../api';
 import { useDialogs } from '../../context/DialogContext';
 import { errorText } from '../../hooks/useTranslate';
+import { fetchLibraryProjects, invalidateLibraryCache } from '../../utils/libraryCache';
 import { Button, Card, EmptyState, IconButton, INPUT, Modal, StatusChip } from '../ui';
 
 const SHARED = { glossary: 'glossary', context: 'context guide', characters: 'characters' };
@@ -27,14 +28,13 @@ function LinkShowsModal({ open, universe, members, onClose, onLinked, toast }) {
         if (!open) return;
         setPicked(new Set());
         setSearch('');
-        api.getLibrary().then(res => setLibrary(res.data)).catch(() => setLibrary({}));
+        fetchLibraryProjects().then(setLibrary).catch(() => setLibrary([]));
     }, [open]);
 
     const titles = useMemo(() => {
         if (!library) return [];
         const inside = new Set(members.map(m => m.name));
-        return ['series', 'movies', 'other', 'universes', 'ignored']
-            .flatMap(g => library[g] || [])
+        return library
             .filter(t => t.name !== universe && !inside.has(t.name))
             .sort((a, b) => (a.show_name || a.name).localeCompare(b.show_name || b.name));
     }, [library, members, universe]);
@@ -51,6 +51,7 @@ function LinkShowsModal({ open, universe, members, onClose, onLinked, toast }) {
         setSaving(true);
         try {
             const res = await api.changeUniverseMembers(universe, { add: [...picked] });
+            invalidateLibraryCache();   // the library says which universe a title is in
             const n = res.data?.linked?.length || 0;
             toast.success(`${n} title${n === 1 ? '' : 's'} now share${n === 1 ? 's' : ''} this universe.`);
             onLinked();
@@ -122,6 +123,7 @@ export default function UniverseShows({ universe, members = [], onChanged, toast
         if (!ok) return;
         try {
             await api.changeUniverseMembers(universe, { remove: [member.name] });
+            invalidateLibraryCache();
             toast.success(`${member.show_name || member.name} no longer shares ${universe}.`);
             onChanged();
         } catch (err) {

@@ -437,7 +437,9 @@ export const useGlossaryState = ({
     const deferredSearchFilter = useDeferredValue(searchFilter);
 
     // Filter computation
-    const filteredTerms = useMemo(() => {
+    // `structureVersion` names which terms are listed and in what order: an inline edit keeps it, anything that lists
+    // them anew (a filter, an added or removed term, a reload) raises it.
+    const { items: filteredTerms, structureVersion: filteredStructureVersion } = useMemo(() => {
         const filterKey = `${deferredSearchFilter}\0${sourceFilter}\0${typeFilter}`;
         if (filterKey !== lastFilterKeyRef.current) {
             pinnedEditUidsRef.current.clear();
@@ -445,7 +447,7 @@ export const useGlossaryState = ({
         }
         const cached = cachedFilteredRef.current;
         if (cached && cached.terms === terms && cached.filterKey === filterKey) {
-            return cached.items;
+            return cached;
         }
         const pending = pendingInlineEditRef.current;
         if (
@@ -459,14 +461,16 @@ export const useGlossaryState = ({
             if (filteredIdx !== undefined) {
                 const patched = cached.items.slice();
                 patched[filteredIdx] = { term: terms[pending.index], index: pending.index };
-                cachedFilteredRef.current = {
+                const next = {
                     terms,
                     filterKey,
                     items: patched,
                     uidToFilteredIndex: cached.uidToFilteredIndex,
+                    structureVersion: cached.structureVersion,
                 };
+                cachedFilteredRef.current = next;
                 pendingInlineEditRef.current = null;
-                return patched;
+                return next;
             }
         }
         pendingInlineEditRef.current = null;
@@ -499,13 +503,15 @@ export const useGlossaryState = ({
             uidToFilteredIndex.set(term._uid, result.length);
             result.push({ term, index });
         }
-        cachedFilteredRef.current = {
+        const rebuilt = {
             terms,
             filterKey,
             items: result,
             uidToFilteredIndex,
+            structureVersion: (cached?.structureVersion ?? 0) + 1,
         };
-        return result;
+        cachedFilteredRef.current = rebuilt;
+        return rebuilt;
     }, [terms, deferredSearchFilter, sourceFilter, typeFilter]);
 
     const filteredTermsRef = useRef(filteredTerms);
@@ -644,6 +650,7 @@ export const useGlossaryState = ({
         typeFilter,
         setTypeFilter,
         filteredTerms,
+        filteredStructureVersion,
         allTypes,
         upstreamModifiedCount,
         inheritedCount,

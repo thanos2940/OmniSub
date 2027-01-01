@@ -547,11 +547,16 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                     self._active += time.time() - self._busy_since
 
     def _transition(self, status: str, message: str = "") -> None:
-        """Change the status and send its one ``agent_runner`` event {status, message}. Sent under the lock,
-        so the events arrive in the order of the changes."""
+        """Change the status and send its one ``agent_runner`` event {status, message, project_names}, with
+        ``project_name`` too when the episodes in hand are all of one show. Sent under the lock, so the events
+        arrive in the order of the changes."""
         with self.lock:
             self.status, self.message = status, message
-            self._event("agent_runner", {"status": status, "message": message})
+            projects = sorted({p for p in (*self.held.values(), *(v.get("project") for v in self.lanes.values())) if p})
+            data: Dict[str, Any] = {"status": status, "message": message, "project_names": projects}
+            if len(projects) == 1:
+                data["project_name"] = projects[0]
+            self._event("agent_runner", data)
 
     def _set_status(self, status: str, message: str = "") -> None:
         """Running/waiting updates from the lanes; never over a stop or a final state."""
@@ -969,12 +974,16 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         if not ids:
             return
         try:
+            projects = set()
             with TranslationQueue()._conn() as conn:
                 for queue_id in ids:
+                    row = conn.execute("SELECT project_name FROM translation_queue WHERE id = ?", (queue_id,)).fetchone()
+                    if row:
+                        projects.add(row["project_name"])
                     conn.execute("UPDATE translation_queue SET status = 'pending', completed_at = NULL WHERE id = ? "
                                  "AND status = 'failed' AND last_error LIKE 'The translation runner gave up%'", (queue_id,))
                 conn.commit()
-            TranslationQueue()._changed("runner_crash_run")
+            TranslationQueue()._changed("runner_crash_run", project_names=projects)
         except Exception as exc:
             logger.warning(f"Could not put the episodes of the crash run back in the queue: {exc}")
 

@@ -340,7 +340,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
     );
 });
 
-const EditorView = React.memo(function EditorView({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onPatchCue, onSave, isLoading, project, projectName, parentProject, suppressedTerms, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
+const EditorView = React.memo(function EditorView({ data, dataChange = null, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onPatchCue, onSave, isLoading, project, projectName, parentProject, suppressedTerms, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
     const { confirm } = useDialogs();
     const [showGlossary, setShowGlossary] = useState(false);
     const [glossaryDirty, setGlossaryDirty] = useState(false);
@@ -551,6 +551,8 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     // re-scan the entire episode or trigger virtualizer offset rebuilds.
     const staticSearchCacheRef = useRef(new Map());
     const filterStateRef = useRef(null);
+    const dataChangeRef = useRef(dataChange);   // only ever used together with the `data` it names
+    dataChangeRef.current = dataChange;
     const query = deferredSearchQuery.trim().toLowerCase();
     const { visibleRows, counts, keysVersion } = useMemo(() => {
         const prev = filterStateRef.current;
@@ -571,10 +573,18 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         ) {
             const changedIndices = [];
             const MAX_INCREMENTAL_CHANGES = 16;
-            for (let i = 0; i < data.length; i++) {
-                if (data[i] !== prev.data[i]) {
-                    changedIndices.push(i);
-                    if (changedIndices.length > MAX_INCREMENTAL_CHANGES) break;
+            const hint = dataChangeRef.current;
+            if (hint && hint.data === data && hint.base === prev.data) {
+                // The page says which cues it edited: no need to compare them all.
+                for (const i of hint.indices) {
+                    if (data[i] !== prev.data[i]) changedIndices.push(i);
+                }
+            } else {
+                for (let i = 0; i < data.length; i++) {
+                    if (data[i] !== prev.data[i]) {
+                        changedIndices.push(i);
+                        if (changedIndices.length > MAX_INCREMENTAL_CHANGES) break;
+                    }
                 }
             }
 

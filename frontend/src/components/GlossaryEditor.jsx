@@ -44,6 +44,7 @@ const GlossaryEditor = ({
         typeFilter,
         setTypeFilter,
         filteredTerms,
+        filteredStructureVersion,
         allTypes,
         upstreamModifiedCount,
         inheritedCount,
@@ -262,6 +263,7 @@ const GlossaryEditor = ({
             <GlossaryTable
                 ref={tableRef}
                 filteredTerms={filteredTerms}
+                filteredStructureVersion={filteredStructureVersion}
                 selectedTerms={selectedTerms}
                 toggleSelectTerm={toggleSelectTerm}
                 toggleSelectAllFiltered={toggleSelectAllFiltered}

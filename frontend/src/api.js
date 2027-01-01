@@ -267,7 +267,7 @@ export const api = {
         axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/batch-export-to-path`, { episodes: episodeNames }, LONG_CALL),
 
     // Jobs
-    getJob: (jobId) => axios.get(`${API_URL}/jobs/${jobId}`),
+    getJob: (jobId, signal = undefined, etag = null) => conditionalGet(`${API_URL}/jobs/${jobId}`, { signal, etag }),
     cancelJob: (jobId) => axios.post(`${API_URL}/jobs/${jobId}/cancel`),
     // One snapshot of everything live on the server (jobs, running queue rows, runner, worker, summary).
     // JobContext polls this; nothing else polls jobs.
@@ -437,7 +437,7 @@ export const api = {
     releaseQueueItem: (itemId) => axios.post(`${API_URL}/api/queue/${encodeURIComponent(itemId)}/release`),
     deleteQueueItem: (itemId) => axios.delete(`${API_URL}/api/queue/${itemId}`),
     prioritizeQueueItem: (itemId) => axios.post(`${API_URL}/api/queue/${itemId}/prioritize`),
-    getQueueItemLogs: (itemId) => axios.get(`${API_URL}/api/queue/${itemId}/logs`),
+    getQueueItemLogs: (itemId, signal = undefined, etag = null) => conditionalGet(`${API_URL}/api/queue/${itemId}/logs`, { signal, etag }),
     enqueueMissing: (project) => axios.post(`${API_URL}/integrations/arr/library/${encodeURIComponent(project)}/enqueue-missing`, null, LONG_CALL),
     enqueueAllMissing: () => axios.post(`${API_URL}/api/queue/enqueue-missing`, null, JOB_START),
     pauseQueue: () => axios.post(`${API_URL}/api/queue/pause`),
@@ -448,7 +448,7 @@ export const api = {
     clearQueueHistory: () => axios.delete(`${API_URL}/api/queue/clear`, { params: { status: 'history' }, ...JOB_START }),
 
     // Dashboard (Plan 08) & Health (Plan 16)
-    getDashboard: () => axios.get(`${API_URL}/api/dashboard`, JOB_START),
+    getDashboard: (signal = undefined, etag = null) => conditionalGet(`${API_URL}/api/dashboard`, { ...JOB_START, signal, etag }),
     getFullHealth: () => axios.get(`${API_URL}/api/health/full`, JOB_START),
 
     // Consistency (Plan 12)

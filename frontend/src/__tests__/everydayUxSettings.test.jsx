@@ -1,5 +1,5 @@
 // P3-3, P3-4, P3-5, P3-11, P3-12: settings say what really happened and lose nothing.
-import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
+import { render, renderHook, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { Link, MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -26,6 +26,7 @@ vi.mock('../context/DialogContext', () => ({ useDialogs: () => dialogs }));
 
 import { api } from '../api';
 import SettingsPage from '../components/SettingsPage';
+import useInDocker from '../components/settings/useInDocker';
 import CommandPalette from '../components/CommandPalette';
 import ProjectSettingsModal from '../components/ProjectSettingsModal';
 
@@ -45,6 +46,7 @@ const open = async (path) => {
         </MemoryRouter>,
     );
     if (path.startsWith('/settings')) await screen.findByLabelText('Section');
+    await act(async () => {});   // the page can show before the effects of that render ran
 };
 const click = async (el) => act(async () => { fireEvent.click(el); });
 
@@ -210,5 +212,27 @@ describe('Show settings (P3-11)', () => {
         await waitFor(() => expect(onSave).toHaveBeenCalled());
         await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
         expect(onClose).not.toHaveBeenCalled();
+    });
+});
+
+describe('System status on the settings page (#639)', () => {
+    it.each(['translation', 'general'])('is asked for once (%s)', async (section) => {
+        api.getSystemStatus.mockResolvedValue({ data: { supervisor: 'docker' } });
+        await open(`/settings?section=${section}`);
+        expect(api.getSystemStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it('is asked for by a section that is shown on its own, and not by one that was given it', async () => {
+        api.getSystemStatus.mockResolvedValue({ data: { supervisor: 'docker' } });
+        const { result, rerender } = renderHook(({ status }) => useInDocker(status), { initialProps: { status: null } });
+        await act(async () => {});
+        expect(result.current).toBe(false);
+        rerender({ status: { supervisor: 'docker' } });
+        expect(result.current).toBe(true);
+        expect(api.getSystemStatus).not.toHaveBeenCalled();
+
+        const alone = renderHook(() => useInDocker(undefined));
+        await waitFor(() => expect(alone.result.current).toBe(true));
+        expect(api.getSystemStatus).toHaveBeenCalledTimes(1);
     });
 });

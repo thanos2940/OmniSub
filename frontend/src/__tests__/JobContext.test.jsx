@@ -870,3 +870,152 @@ describe('JobContext', () => {
         expect(api.getEvents).toHaveBeenCalledTimes(3);
     });
 });
+
+describe('JobContext while the agent runner waits (#610)', () => {
+    class OpenSocket {
+        static OPEN = 1;
+        static last = null;
+        constructor() { this.readyState = 0; OpenSocket.last = this; }
+        open() { this.readyState = 1; this.onopen?.(); }
+        send() {}
+        close() { this.readyState = 3; this.onclose?.(); }
+    }
+    const runner = (over) => ({ status: 'waiting', running: true, paused: false, message: '', lanes: [], config: {}, ...over });
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.stubGlobal('WebSocket', OpenSocket);
+        localStorage.clear();
+        api.getActivity.mockReset();
+        api.getEvents.mockResolvedValue({ data: { events: [], latest_id: 0 } });
+    });
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
+    const connect = async (runnerState) => {
+        serveSnapshots([emptySnapshot({ runner: runnerState })]);
+        renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        act(() => { OpenSocket.last.open(); });
+        await tick(0);
+        api.getActivity.mockClear();
+    };
+
+    it.each([
+        ['idle', runner({ status: 'idle' }), 1],
+        ['waiting', runner(), 1],
+        ['waiting with an episode in a lane', runner({ lanes: [{ lane: 1, task: 't1' }] }), 12],
+        ['running', runner({ status: 'running' }), 12],
+        ['stopping', runner({ status: 'stopping' }), 12],
+    ])('%s: requests in a minute', async (_name, state, requests) => {
+        await connect(state);
+        await tick(60000);
+        expect(api.getActivity).toHaveBeenCalledTimes(requests);
+    });
+
+    it('wakes up at once on an event, and polls every 5 s again without the WebSocket', async () => {
+        await connect(runner());
+        act(() => { window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type: 'agent_task_claimed' } })); });
+        await tick(0);
+        expect(api.getActivity).toHaveBeenCalledTimes(1);
+
+        act(() => { OpenSocket.last.close(); });
+        await tick(0);
+        api.getActivity.mockClear();
+        await tick(10000);
+        expect(api.getActivity).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe('JobContext snapshots with an ETag, and cards that did not change (#634)', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.stubGlobal('WebSocket', undefined);
+        localStorage.clear();
+        api.getJob.mockReset();
+        api.getActivity.mockReset();
+        api.getEvents.mockResolvedValue({ data: { events: [], latest_id: 0 } });
+    });
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
+    const serve = (answer) => {
+        let n = 0;
+        api.getActivity.mockImplementation(async () => { n += 1; return answer(n); });
+    };
+    const row = (over) => ({ id: 1, project: 'Show', episode: 'E1', kind: 'translation', status: 'running', engine: 'agent', progress: 5, lane: 1, ...over });
+
+    it('trusts a matching ETag without looking into the answer, and renders nothing', async () => {
+        let reads = 0;
+        serve((n) => ({
+            status: 200, headers: { etag: 'W/"same"' },
+            data: n === 1 ? emptySnapshot({ jobs: [job()] }) : { get jobs() { reads += 1; return []; } },
+        }));
+        let renders = 0;
+        const { result } = renderHook(() => { renders += 1; return useJobs(); }, { wrapper });
+        await tick(0);
+        renders = 0;
+        const { snapshot } = result.current;
+        await tick(60000);
+        expect(api.getActivity).toHaveBeenCalledTimes(13);
+        expect(renders).toBe(0);
+        expect(reads).toBe(0);
+        expect(result.current.snapshot).toBe(snapshot);
+    });
+
+    it('takes an answer with another ETag without serialising the snapshot', async () => {
+        serve((n) => ({ status: 200, headers: { etag: `W/"${n}"` }, data: emptySnapshot({ jobs: [job({ progress: n })] }) }));
+        const { result } = renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        const stringify = vi.spyOn(JSON, 'stringify');
+        await tick(5000);
+        expect(result.current.activeJobs.j1.progress).toBe(2);
+        expect(stringify.mock.calls.filter(([value]) => value?.runner)).toHaveLength(0);
+        stringify.mockRestore();
+    });
+
+    it('compares what the answers say when there is no ETag', async () => {
+        serve((n) => ({ data: {
+            ...emptySnapshot({ ts: n }), runner: { eta_minutes: n, throughput: n, lanes: [], status: 'idle', running: false },
+        } }));
+        let renders = 0;
+        renderHook(() => { renders += 1; return useJobs(); }, { wrapper });
+        await tick(0);
+        renders = 0;
+        await tick(30000);
+        expect(renders).toBe(0);
+    });
+
+    it('keeps the cards that did not change while another one does, 20 times', async () => {
+        serve((n) => ({ status: 200, headers: { etag: `W/"${n}"` }, data: emptySnapshot({
+            jobs: [job(), job({ id: 'j2', progress: n })], queue: [row(), row({ id: 2, episode: 'E2', progress: n })],
+        }) }));
+        const { result } = renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        const { j1, j2, bg_1: bg1 } = result.current.activeJobs;
+        for (let i = 0; i < 20; i += 1) await tick(5000);
+        expect(result.current.activeJobs.j1).toBe(j1);
+        expect(result.current.activeJobs.bg_1).toBe(bg1);
+        expect(result.current.activeJobs.j2).not.toBe(j2);
+        expect(result.current.activeJobs.j2.progress).toBe(21);
+        expect(result.current.activeJobs.bg_2.progress).toBe(21);
+    });
+
+    it('asks for a finished job again with the ETag of its last answer, and reads a 304 as that answer (#636)', async () => {
+        serve((n) => ({ status: 200, headers: {}, data: emptySnapshot({ summary: { pending: n } }) }));
+        api.getJob
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"j"' }, data: { status: 'running', progress: 50 } })
+            .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"j"' }, data: '' })
+            .mockResolvedValue({ status: 200, headers: { etag: 'W/"j2"' }, data: { status: 'completed', progress: 100, message: 'Done' } });
+        const { result } = renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        act(() => { result.current.addJob('j9', 'create_context', 'Guide', { projectId: 'Show' }); });
+        for (let i = 0; i < 30 && api.getJob.mock.calls.length < 3; i += 1) await tick(5000);
+        expect(api.getJob.mock.calls.slice(0, 3)).toEqual([['j9'], ['j9', undefined, 'W/"j"'], ['j9', undefined, 'W/"j"']]);
+        expect(result.current.activeJobs.j9).toMatchObject({ status: 'completed', message: 'Done' });
+    });
+});
