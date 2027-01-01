@@ -8,22 +8,23 @@ Backfill for episodes translated before the script guard existed, and the manual
    is gathered across the *whole project* and sent together, so a show with 193 bad
    lines spread over 55 episodes costs ~3 requests, not 55 and certainly not 193.
 
-Lines the model doesn't return, or returns still contaminated, stay flagged
-``needs_review`` rather than being silently accepted.
+Lines the model doesn't return, or returns with anything ``unit_finalizer`` still
+objects to (wrong script, a dropped glossary term, changed tags), stay flagged
+``needs_review`` rather than being silently accepted. Passthrough cues (karaoke,
+drawings, signs without words) keep their authored text and are never looked at.
 """
 
 import asyncio
 import logging
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from utils import storage
 from utils.jobs_manager import update_job
 from utils.language_codes import to_code
 from utils.qc_funnel import (
     FOREIGN_SCRIPT_NOTE_PATTERNS,
-    normalize_post_repair_text,
+    build_validation_kwargs,
     reconcile_review_flags,
-    validate_line,
 )
 from utils.rate_limiter import DailyLimitExhausted, active_model_var
 from utils.script_guard import foreign_issues, scrub_rows
@@ -43,14 +44,18 @@ def _scrubbed_text(row: Dict, target_code: str) -> Optional[str]:
     return row.get("translated") if current is None else current
 
 
-def collect_project_issues(project_name: str, target_code: str) -> Dict:
+def collect_project_issues(project_name: str, target_code: str, translate_lyrics: Optional[bool] = None) -> Dict:
     """Scrub every episode deterministically and report what is left.
 
     Returns ``{"episodes": {ep: rows}, "chars_fixed": int, "tickets": [...]}``
     where each ticket carries the episode/line it came from so a batched response
     can be routed back. A row the scrub cleaned completely loses its wrong-script
-    review note. Nothing is written to disk here.
+    review note. Nothing is written to disk here. ``translate_lyrics`` defaults to
+    the project's own setting.
     """
+    from services.translation.cue_dedup import is_passthrough_cue, resolve_translate_lyrics
+    if translate_lyrics is None:
+        translate_lyrics = resolve_translate_lyrics(storage.load_effective_project_metadata(project_name))
     episodes: Dict[str, List[Dict]] = {}
     tickets: List[Dict] = []
     chars_fixed = 0
@@ -61,13 +66,13 @@ def collect_project_issues(project_name: str, target_code: str) -> Dict:
             continue
         rows = ep_data["data"]
         before = [_scrubbed_text(row, target_code) for row in rows]
-        n_fixed = scrub_rows(rows, target_code, target_code)
+        n_fixed = scrub_rows(rows, target_code, target_code, translate_lyrics=translate_lyrics)
 
         ep_tickets = []
         for i, row in enumerate(rows):
             current = ((row.get("translations", {}) or {}).get(target_code)
                        or row.get("translated") or "")
-            if not current:
+            if not current or is_passthrough_cue(row, translate_lyrics=translate_lyrics):
                 continue
             issues = foreign_issues(row.get("original") or "", current, target_code)
             if issues:
@@ -100,14 +105,19 @@ async def _repair_chunk(
     target_lang_name: str,
     model_name: str,
     target_lang_code: Optional[str] = None,
+    glossary_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Dict[int, str]:
-    """One model call for a whole chunk. Returns ``{item_number: corrected_text}``."""
+    """One model call for a whole chunk. Returns ``{item_number: corrected_text}``.
+
+    ``glossary_kwargs``: the project's glossary index (``build_validation_kwargs``); the terms the chunk's
+    lines need go into the prompt.
+    """
     from adk_agents.llm_factory import generate
     from utils.llm_utils import parse_translations_from_text, strip_reasoning_blocks
     from utils.cue_breaks import restore_cue_breaks
     from utils.qc_funnel import build_repair_prompt_items
 
-    prompt = build_repair_prompt_items(chunk, target_lang_name)
+    prompt = build_repair_prompt_items(chunk, target_lang_name, **(glossary_kwargs or {}))
     source_lines = [item.get("source") or "" for item in chunk]
     resolved_lang_code = target_lang_code or (to_code(target_lang_name) if target_lang_name else None)
 
@@ -163,7 +173,8 @@ async def repair_project_scripts(
     """
     update_job(job_id, status="running", progress=0.0, message="Scanning translations...")
     try:
-        proj_meta = storage.load_project_metadata(project_name)
+        # With what it inherits from its series; read only, never saved back.
+        proj_meta = await asyncio.to_thread(storage.load_effective_project_metadata, project_name)
         if not proj_meta:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -171,7 +182,10 @@ async def repair_project_scripts(
         target_lang = proj_meta.get("target_language", "Greek")
         target_code = to_code(target_lang)
 
-        found = await asyncio.to_thread(collect_project_issues, project_name, target_code)
+        from services.translation.cue_dedup import resolve_translate_lyrics
+        found = await asyncio.to_thread(
+            collect_project_issues, project_name, target_code, resolve_translate_lyrics(proj_meta)
+        )
         episodes, tickets = found["episodes"], found["tickets"]
         chars_fixed = found["chars_fixed"]
 
@@ -195,6 +209,20 @@ async def repair_project_scripts(
                 model = resolve_model("reconciliation", proj_meta)
             active_model_var.set(model)
 
+            from services.unit_finalizer import finalize_units, finalizer_options
+            glossary = proj_meta.get("glossary")
+            vocab: Optional[Set[str]] = None
+            repair_kwargs: Dict[str, Any] = {}
+            if isinstance(glossary, dict) and glossary.get("terms"):
+                try:
+                    from utils.glossary_judgment import project_vocabulary
+                    vocab = await asyncio.to_thread(project_vocabulary, project_name)
+                except Exception:
+                    vocab = None
+                repair_kwargs["glossary_kwargs"] = build_validation_kwargs(glossary, target_code, vocab)
+            options = finalizer_options(proj_meta, storage.load_global_config() or {}, vocab=vocab)
+            options["fix_script"] = True   # what this job is for, also when the guard is off elsewhere
+
             chunks = [tickets[i:i + chunk_size] for i in range(0, len(tickets), chunk_size)]
             update_job(job_id, log=f"{project_name}: repairing {len(tickets)} line(s) in "
                                    f"{len(chunks)} batched request(s) (model: {model})")
@@ -206,6 +234,7 @@ async def repair_project_scripts(
                         target_lang,
                         model,
                         target_lang_code=target_code,
+                        **repair_kwargs,
                     )
                     requests_made += 1
                 except DailyLimitExhausted:
@@ -215,15 +244,19 @@ async def repair_project_scripts(
                     update_job(job_id, log=f"Repair batch {c_i + 1} failed (lines stay flagged): {e}")
                     continue
 
+                finals, residual = finalize_units(
+                    {n: ticket["source"] for n, ticket in enumerate(chunk, start=1)},
+                    {n: by_item.get(n) or "" for n in range(1, len(chunk) + 1)},
+                    target_code,
+                    target_lang,
+                    **options,
+                )
                 for n, ticket in enumerate(chunk, start=1):
-                    raw_text = (by_item.get(n) or "").strip()
-                    if not raw_text:
-                        continue
-                    new_text = normalize_post_repair_text(raw_text, target_code)
-                    row = episodes[ticket["episode"]][ticket["index"]]
+                    new_text = finals.get(n) or ""
                     # Only accept a correction that passes the full per-line validator.
-                    if validate_line(ticket["source"], new_text, target_code):
+                    if not new_text or residual.get(n):
                         continue
+                    row = episodes[ticket["episode"]][ticket["index"]]
                     row.setdefault("translations", {})[target_code] = new_text
                     row["translated"] = new_text
                     reconcile_review_flags(

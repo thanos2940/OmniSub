@@ -211,13 +211,14 @@ class _ItemIntervalIndex:
     including nested, zero-duration, and inverted intervals.
     """
 
-    __slots__ = ("_entries", "_starts", "_prefix_max_end")
+    __slots__ = ("_entries", "_starts", "_prefix_max_end", "_slots")
 
     def __init__(self, items: List[_Item], width_cache: Optional[_WidthCache] = None) -> None:
         sorted_items = sorted(items, key=lambda it: it.start)
         starts: List[float] = []
         prefix_max_end: List[float] = []
         entries: List[Tuple[_Item, float, float, float, float, float]] = []
+        slots: Dict[_Item, int] = {}
         running_max = None
         for it in sorted_items:
             starts.append(it.start)
@@ -225,12 +226,27 @@ class _ItemIntervalIndex:
             if running_max is None or end > running_max:
                 running_max = end
             prefix_max_end.append(running_max)
-            o_top, o_bot = _vband(it, it.lines)
-            ox0, ox1 = _hspan(it, _widest(it, width_cache))
-            entries.append((it, end, o_top, o_bot, ox0, ox1))
+            slots[it] = len(entries)
+            entries.append(self._entry(it, width_cache))
         self._entries = entries
+        self._slots = slots
         self._starts = starts
         self._prefix_max_end = prefix_max_end
+
+    @staticmethod
+    def _entry(
+        it: _Item, width_cache: Optional[_WidthCache] = None
+    ) -> Tuple[_Item, float, float, float, float, float]:
+        o_top, o_bot = _vband(it, it.lines)
+        ox0, ox1 = _hspan(it, _widest(it, width_cache))
+        return it, it.end, o_top, o_bot, ox0, ox1
+
+    def update_item(self, it: _Item, width_cache: Optional[_WidthCache] = None) -> None:
+        """Refresh the cached box of a re-wrapped or condensed item. Its times never change while
+        signs are fitted, so the interval arrays stay valid."""
+        slot = self._slots.get(it)
+        if slot is not None:
+            self._entries[slot] = self._entry(it, width_cache)
 
     def collides(
         self,
@@ -321,12 +337,18 @@ def _fit_translated_sign_group(
             if it.fscx > 0 and it.fs > 0
         )
         if not collides:
-            wrapped_text = _plain_to_ass_text("\n".join(lines))
+            wrapped_plain = "\n".join(lines)
+            wrapped_text = _plain_to_ass_text(wrapped_plain)
             changed = 0
             for it in group:
                 if it.fscx <= 0 or it.fs <= 0:
                     continue
                 it.ev.text = it.prefix + wrapped_text + it.suffix
+                # Later signs on screen at the same time must see the box as it is now.
+                it.text = wrapped_plain
+                it.lines = len(lines)
+                if item_index is not None:
+                    item_index.update_item(it, width_cache)
                 changed += 1
             return changed
 
@@ -339,12 +361,18 @@ def _fit_translated_sign_group(
         floor_fscx = min(MIN_CONDENSE, int(it.fscx))
         new_fscx = max(floor_fscx, int(it.fscx * min_ratio))
         extra = f"\\fscx{new_fscx}"
+        new_fs = None
         actual_fscx_ratio = new_fscx / it.fscx
         if actual_fscx_ratio > min_ratio:
             fs_ratio = min_ratio / actual_fscx_ratio
             new_fs = max(int(it.fs * MIN_FONT_FRACTION), int(it.fs * fs_ratio))
             extra += f"\\fs{new_fs}"
         it.ev.text = it.prefix + "{" + extra + "}" + plain_text + it.suffix
+        it.fscx = float(new_fscx)
+        if new_fs is not None:
+            it.fs = float(new_fs)
+        if item_index is not None:
+            item_index.update_item(it, width_cache)
         changed += 1
     return changed
 

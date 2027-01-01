@@ -25,7 +25,10 @@ from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple
 
 from utils.ass_parser import (
+    _NOT_SPEAKERS,  # noqa: F401  (re-exported with speaker_of and layer_key)
+    layer_key,
     refresh_passthrough,
+    speaker_of,
     is_untranslatable_text,
     _srt_timecode_to_ms,
     _SONG_STYLE_RE,
@@ -68,36 +71,6 @@ class Unit:
     start_ms: int = 0
     end_ms: int = 0
     speaker: str = ""               # an ASS event's Name (actor) field, when it names a character
-
-
-# ASS "Name" values that label a kind of line rather than a speaker.
-_NOT_SPEAKERS = {"sign", "signs", "ts", "typeset", "typesetting", "title", "titles", "op", "ed", "insert", "song",
-                 "songs", "lyrics", "karaoke", "kfx", "tl", "tlc", "tl note", "tn", "note", "notes", "credit",
-                 "credits", "staff", "default", "main", "top", "italics", "flashback", "eyecatch", "next episode",
-                 "preview", "logo", "text", "caption", "captions", "sfx", "fx", "music", "bgm", "on screen", "narrator",
-                 "unknown", "none", "n/a"}
-
-
-def speaker_of(meta: Optional[Dict]) -> str:
-    """The character an ASS event's Name field names ("" for none, or for labels such as "Signs" or "OP")."""
-    name = " ".join(str((meta or {}).get("name") or "").split())
-    if not name or len(name) > 40 or name.lower() in _NOT_SPEAKERS or not any(c.isalpha() for c in name):
-        return ""
-    return name
-
-
-def layer_key(slots: Dict[tuple, List[str]], base: tuple, speaker: str) -> tuple:
-    """The dedup key of a spoken line at ``base`` (its times and text). Stacked typesetting layers are one line,
-    but two *named* speakers saying the same thing at the same moment are two: the translation may differ with
-    their gender. A layer that names nobody belongs with one that does. ``slots``: this episode's lines so far."""
-    who = " ".join((speaker or "").split()).casefold()
-    known = slots.setdefault(base, [])
-    for i, name in enumerate(known):
-        if not who or not name or name == who:
-            known[i] = name or who
-            return (*base, i)
-    known.append(who)
-    return (*base, len(known) - 1)
 
 
 # Order of the kinds in the work file and the prompts.

@@ -1180,6 +1180,23 @@ def _norm_segment_for_compare(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", vis).casefold()
 
 
+_OUTER_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ('“', '”'), ('‘', '’'), ('«', '»'))
+_APOSTROPHE_RE = re.compile(r"(?<=\w)['’](?=\w)")
+
+
+def _has_outer_quotes(text: Optional[str]) -> bool:
+    """True when one pair of quotation marks wraps the whole line (inside its outer markup), rather than two
+    quotes that only start and end it ('"Yes", he said, "no"')."""
+    if not text:
+        return False
+    s, _ = _strip_outer_html_and_ass(text)
+    for q_open, q_close in _OUTER_QUOTE_PAIRS:
+        if len(s) > 2 and s.startswith(q_open) and s.endswith(q_close):
+            inner = _APOSTROPHE_RE.sub("", s[1:-1])
+            return bool(inner.strip()) and q_open not in inner and q_close not in inner
+    return False
+
+
 def sanitize_translation_text(
     text: str,
     source_text: Optional[str] = None,
@@ -1254,9 +1271,15 @@ def sanitize_translation_text(
         if _SRT_TIMECODE_RE.match(s):
             return s
 
+        source_quoted = _has_outer_quotes(s_line)
+        source_has_arrow = bool(s_line) and any(arrow in s_line for arrow in ("->", "=>", "→"))
+        outer_quotes: Optional[Tuple[str, str]] = None   # taken off in Step A, put back when the source has them
+
         # A. Strip outer quotes wrapping the whole line first
         # Only if the opening quote is not closed before an arrow (or inside the line when there is no arrow)
         for q_open, q_close in (('"', '"'), ("'", "'"), ('“', '”')):
+            if source_quoted and source_has_arrow:
+                break   # the arrow is the source's own: Step E compares the line with the quoted source
             if s.startswith(q_open) and s.endswith(q_close) and len(s) >= 2:
                 inner = s[1:-1]
                 arrow_indices = [inner.find(a) for a in ("->", "=>", "→") if inner.find(a) != -1]
@@ -1267,10 +1290,13 @@ def sanitize_translation_text(
                 elif q_open in inner or q_close in inner:
                     break
                 s = inner.strip()
+                if source_quoted and s:
+                    outer_quotes = (q_open, q_close)
                 break
 
         # B & C. Outer HTML tag wrapping and ASS override tag prefixes in any order
         s, line_wrappers = _strip_outer_html_and_ass(s)
+        before_leak_steps = s
 
         s_line_clean = s_line.strip() if s_line else ""
         if s_line_clean:
@@ -1387,15 +1413,21 @@ def sanitize_translation_text(
         # H. Strip stray leading colons or equals (PRESERVING leading '-' for dialogue dashes!)
         s = _LEADING_COLON_EQ_RE.sub('', s).strip()
 
-        # I. Clean up matched outer quotes around target candidate (preserving multi-phrase quotes and unmatched edge quotes)
-        for q_open, q_close in (('"', '"'), ("'", "'"), ('“', '”')):
+        # I. Clean up matched outer quotes around target candidate (preserving multi-phrase quotes and unmatched edge
+        # quotes), unless the source line is quoted too
+        for q_open, q_close in () if source_quoted else (('"', '"'), ("'", "'"), ('“', '”')):
             if s.startswith(q_open) and s.endswith(q_close) and len(s) >= 2:
                 inner = s[1:-1]
                 if q_open not in inner and q_close not in inner:
                     s = inner.strip()
 
         # J. Re-attach stripped wrappers in reverse order (inverse of Steps B/C)
+        candidate = s
         s = _reattach_outer_html_and_ass(s, line_wrappers)
+
+        # K. Put back the quotes of Step A, unless what a leak left behind came with its own
+        if outer_quotes and candidate and (candidate == before_leak_steps or not _has_outer_quotes(candidate)):
+            s = f"{outer_quotes[0]}{s}{outer_quotes[1]}"
 
         return s
 

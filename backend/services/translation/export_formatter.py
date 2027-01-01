@@ -552,7 +552,7 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
     Atomic, guarded against foreign files and registered like the main export.
     Returns the path written, else None.
     """
-    from utils.ass_parser import strip_ass_overrides_to_plain_text
+    from utils.ass_parser import _srt_timecode_to_ms, strip_ass_overrides_to_plain_text, unify_layer_duplicates
     from utils.language_codes import file_lang_tag
     gc = global_config if global_config is not None else (storage.load_global_config() or {})
     if primary_lang_code is None and project_name:
@@ -575,8 +575,14 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
                 cleaned_row.setdefault("translations", {})[tgt_lang] = plain_text
             elif isinstance(cleaned_row.get("translations"), dict):
                 cleaned_row["translations"][tgt_lang] = ""
+            ass_meta = cleaned_row["_ass"]
+            if cleaned_row.get("timecode") and (ass_meta.get("start_ms") is None or ass_meta.get("end_ms") is None):
+                # Without its times, a repeated line elsewhere in the episode would count as a layer of this one.
+                ass_meta["start_ms"], ass_meta["end_ms"] = _srt_timecode_to_ms(cleaned_row["timecode"])
             dialogue_rows.append(cleaned_row)
         if dialogue_rows:
+            # Stacked layers whose translations diverged become one cue, as in the styled export.
+            unify_layer_duplicates(dialogue_rows, lang_code=tgt_lang, primary_lang_code=primary_lang_code)
             _apply_output_conformance(dialogue_rows, tgt_lang, gc, primary_lang_code=primary_lang_code)
         content = _ass_rows_to_srt(dialogue_rows, tgt_lang, primary_lang_code=primary_lang_code)
         if not content.strip():

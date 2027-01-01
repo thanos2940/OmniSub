@@ -13,9 +13,10 @@ from utils.language_codes import to_code
 from utils.rate_limiter import RateLimiter, DailyLimitExhausted, per_model_rate_limiter, active_model_var
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
 from utils.jobs_manager import update_job, jobs
+from utils.qc_funnel import reconcile_review_flags
 from utils.cue_breaks import BREAK_NOTE, BREAK_TOKEN, escape_cue_breaks, restore_cue_breaks
 from utils.subtitle_conformance import is_dash_dialogue
-from utils.translation_lookup import get_entry_translation
+from utils.translation_lookup import get_entry_translation, set_entry_translation
 from services.translation.cue_dedup import (
     is_song_cue,
     is_translatable_cue as _shared_is_translatable_cue,
@@ -129,7 +130,7 @@ async def _retranslate_minority_lines(
     by_item = {p["index"]: p["text"] for p in parsed}
 
     retranslated_count = 0
-    from services.unit_finalizer import finalize_units, finalizer_options, flag_cue
+    from services.unit_finalizer import finalize_units, finalizer_options
     from utils.qc_funnel import build_validation_kwargs, new_validator_issues
     sources = {idx: parsed_srt[idx].get("original") or "" for idx, _ in items}
     replies = {
@@ -154,12 +155,7 @@ async def _retranslate_minority_lines(
         if broken:
             update_job(job_id, log=f"Line {idx + 1} not reconciled, the new text has a problem: {', '.join(broken)}")
             continue
-        # The same event drawn again (an ASS layer) follows; the same words at another moment do not.
-        for row in [idx, *layer_duplicates(parsed_srt, idx)]:
-            parsed_srt[row].setdefault("translations", {})[target_lang_code] = new_trans
-            if target_lang_code == primary_code:
-                parsed_srt[row]["translated"] = new_trans
-            flag_cue(parsed_srt[row], issues.get(idx))
+        _write_back(parsed_srt, idx, new_trans, target_lang_code, primary_code, issues.get(idx))
         retranslated_count += 1
         update_job(job_id, log=f"Line {idx + 1} reconciled: '{curr}' -> '{new_trans}'")
 
@@ -169,37 +165,64 @@ async def _retranslate_minority_lines(
 MISSING_LINE_BATCH_SIZE = 25
 
 
-def _is_greek_target(target_lang_name: str, target_lang_code: str) -> bool:
-    """Return True if the target language is Greek."""
-    return (
-        (target_lang_name or "").strip().lower() in ("greek", "el", "ελληνικά")
-        or (target_lang_code or "").strip().lower() in ("el", "ell", "gre", "grk")
-    )
+RECOVERED_NOTE = "Translation missing — API failure (Fixed via context-aware fallback)"
+# What the other passes note on a line they found no translation for: outdated once it has one.
+_MISSING_NOTE_PATTERNS = (r"Translation missing — [^;|]*",)
 
 
-def _postprocess_recovered_translation(
-    raw_text: str,
-    source_text: str,
+def _recovery_options(
+    metadata: Optional[Dict],
+    glossary: Optional[Dict],
+    vocab: Optional[Set[str]],
+    is_japanese: Optional[bool],
+) -> Dict[str, Any]:
+    """The ``finalize_units`` options of one recovery call: the project's, with what the caller already knows."""
+    from services.unit_finalizer import finalizer_options
+    options = finalizer_options(metadata, storage.load_global_config() or {}, vocab=vocab)
+    if glossary is not None:
+        options["glossary"] = glossary
+    if is_japanese is not None:
+        options["japanese_work"] = bool(is_japanese)
+    return options
+
+
+def _finalize_recovered(
+    replies: Dict[int, str],
+    parsed_srt: List[Dict],
     target_lang_name: str,
     target_lang_code: str,
-    apply_greek_tonos: bool,
-) -> str:
-    """Strip reasoning blocks, sanitize recovered text, and optionally fix Greek tonos."""
-    from utils.text_normalize import sanitize_translation_text
+    options: Dict[str, Any],
+) -> Tuple[Dict[int, str], Dict[int, List[str]]]:
+    """Model replies by cue index through the same final pass as every other lane: ``(texts, issues)``.
 
-    cleaned = strip_reasoning_blocks((raw_text or "").strip()).strip()
-    if not cleaned:
-        return ""
-    cleaned = sanitize_translation_text(
-        cleaned,
-        source_text=source_text,
-        target_lang=target_lang_name,
-        target_lang_code=target_lang_code,
-    )
-    if apply_greek_tonos and cleaned:
-        from utils.text_normalize import fix_japanese_name_greek_tonos
-        cleaned = fix_japanese_name_greek_tonos(cleaned)
-    return cleaned
+    A cue whose reply held no translation is in neither."""
+    from services.unit_finalizer import finalize_units
+    sources = {idx: parsed_srt[idx].get("original") or "" for idx in replies}
+    texts = {
+        idx: restore_cue_breaks(strip_reasoning_blocks((raw or "").strip()).strip(), sources[idx])
+        for idx, raw in replies.items()
+    }
+    finals, issues = finalize_units(sources, texts, target_lang_code, target_lang_name, **options)
+    finals = {idx: text for idx, text in finals.items() if text}
+    return finals, {idx: found for idx, found in issues.items() if idx in finals}
+
+
+def _write_back(
+    parsed_srt: List[Dict],
+    idx: int,
+    text: str,
+    target_lang_code: str,
+    primary_code: str,
+    issues: Optional[List[str]] = None,
+) -> List[int]:
+    """Store a cue's new translation and the findings about it, on the cue and on the same event drawn again
+    (an ASS layer); the same words at another moment are left alone. Returns the rows written."""
+    from services.unit_finalizer import flag_cue
+    written = [idx, *layer_duplicates(parsed_srt, idx)]
+    for row in written:
+        set_entry_translation(parsed_srt[row], text, target_lang_code, primary_lang_code=primary_code)
+        flag_cue(parsed_srt[row], issues)
+    return written
 
 
 def _build_merged_context_windows(
@@ -270,13 +293,15 @@ async def _translate_missing_lines_with_context(
     translate_lyrics: Optional[bool] = None,
     cache_name: Optional[str] = None,
     on_cache_invalidated: Optional[Callable[[str], Any]] = None,
+    issues_out: Optional[Dict[int, List[str]]] = None,
 ) -> Dict[int, str]:
     """Translate missing subtitle lines in batches using merged context windows and structured JSON.
 
     Modeled on ``_retranslate_minority_lines``: groups up to ``batch_size`` cues per
     ``generate(..., role="repair")`` call with merged +/-2 neighbor context windows
     (no duplicated neighbors), structured JSON output via ``SceneTranslationResponse``
-    when enabled, and ``parse_translations_from_text`` fallback when disabled.
+    when enabled, and ``parse_translations_from_text`` fallback when disabled. Each batch goes
+    through ``finalize_units``; what it still objects to is added to ``issues_out`` by cue index.
     """
     loaded_proj_meta: Optional[Dict] = None
     if translate_lyrics is None:
@@ -295,14 +320,9 @@ async def _translate_missing_lines_with_context(
             loaded_proj_meta = storage.load_effective_project_metadata(project_name)
         glossary = loaded_proj_meta.get("glossary")
 
-    apply_greek_tonos = False
-    if _is_greek_target(target_lang_name, target_lang_code):
-        if is_japanese is None:
-            from utils.work_origin import is_japanese_work
-            if loaded_proj_meta is None:
-                loaded_proj_meta = storage.load_effective_project_metadata(project_name)
-            is_japanese = is_japanese_work(loaded_proj_meta)
-        apply_greek_tonos = bool(is_japanese)
+    if is_japanese is None and loaded_proj_meta is None:
+        loaded_proj_meta = storage.load_effective_project_metadata(project_name)
+    options = _recovery_options(loaded_proj_meta, glossary, vocab, is_japanese)
 
     from adk_agents.llm_factory import generate
     from utils.structured_output import (
@@ -495,19 +515,16 @@ async def _translate_missing_lines_with_context(
             ):
                 by_batch_num[batch_num] = item.get("text") or ""
 
-        for batch_num, idx in enumerate(chunk_indices, start=1):
-            raw_trans = (by_batch_num.get(batch_num) or "").strip()
-            if not raw_trans:
-                continue
-            cleaned = _postprocess_recovered_translation(
-                raw_text=restore_cue_breaks(raw_trans, parsed_srt[idx].get("original") or ""),
-                source_text=parsed_srt[idx].get("original", ""),
-                target_lang_name=target_lang_name,
-                target_lang_code=target_lang_code,
-                apply_greek_tonos=apply_greek_tonos,
-            )
-            if cleaned:
-                recovered[idx] = cleaned
+        finals, issues = _finalize_recovered(
+            {idx: by_batch_num.get(batch_num) or "" for batch_num, idx in enumerate(chunk_indices, start=1)},
+            parsed_srt,
+            target_lang_name,
+            target_lang_code,
+            options,
+        )
+        recovered.update(finals)
+        if issues_out is not None:
+            issues_out.update(issues)
 
     return recovered
 
@@ -524,12 +541,19 @@ async def _translate_missing_line_with_context(
     rate_limiter: RateLimiter,
     is_japanese: Optional[bool] = None,
     primary_lang_code: Optional[str] = None,
+    glossary: Optional[Dict] = None,
+    vocab: Optional[Set[str]] = None,
+    issues_out: Optional[Dict[int, List[str]]] = None,
 ) -> Optional[str]:
+    """Translate one missing line from its two neighbours on each side, through the same final pass as the batched
+    recovery. What that still objects to is added to ``issues_out`` under ``line_idx``."""
     context_lines = []
 
-    if primary_lang_code is None:
+    proj_meta: Optional[Dict] = None
+    if primary_lang_code is None or glossary is None or is_japanese is None:
         proj_meta = storage.load_effective_project_metadata(project_name)
-        primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
+    if primary_lang_code is None:
+        primary_lang_code = to_code((proj_meta or {}).get("target_language", "Greek"))
 
     def get_trans(idx):
         if idx in translated_map:
@@ -579,19 +603,16 @@ async def _translate_missing_line_with_context(
             role="repair",
         )
         if res:
-            apply_greek_tonos = False
-            if _is_greek_target(target_lang_name, target_lang_code):
-                if is_japanese is None:
-                    from utils.work_origin import is_japanese_work
-                    is_japanese = is_japanese_work(storage.load_effective_project_metadata(project_name))
-                apply_greek_tonos = bool(is_japanese)
-            return _postprocess_recovered_translation(
-                raw_text=res,
-                source_text=parsed_srt[line_idx].get("original", ""),
-                target_lang_name=target_lang_name,
-                target_lang_code=target_lang_code,
-                apply_greek_tonos=apply_greek_tonos,
+            finals, issues = _finalize_recovered(
+                {line_idx: res},
+                parsed_srt,
+                target_lang_name,
+                target_lang_code,
+                _recovery_options(proj_meta, glossary, vocab, is_japanese),
             )
+            if issues_out is not None:
+                issues_out.update(issues)
+            return finals.get(line_idx, "")
     except DailyLimitExhausted:
         raise
     except Exception as e:
@@ -720,6 +741,8 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                     primary_code,
                     translate_lyrics=translate_lyrics,
                 )
+                missing = {t["line_idx"] for t in lang_tasks}
+                filled: Set[int] = set()
 
                 for batch_start in range(0, len(lang_tasks), MISSING_LINE_BATCH_SIZE):
                     if jobs[job_id].cancelled:
@@ -729,10 +752,11 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                     batch = lang_tasks[batch_start:batch_start + MISSING_LINE_BATCH_SIZE]
                     batch_indices = [
                         t["line_idx"] for t in batch
-                        if 0 <= t["line_idx"] < len(parsed_srt)
+                        if 0 <= t["line_idx"] < len(parsed_srt) and t["line_idx"] not in filled
                     ]
 
                     if batch_indices:
+                        line_issues: Dict[int, List[str]] = {}
                         recovered = await _translate_missing_lines_with_context(
                             project_name=project_name,
                             episode_name=ep_name,
@@ -748,21 +772,26 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                             translate_lyrics=translate_lyrics,
                             glossary=glossary,
                             vocab=vocab,
+                            issues_out=line_issues,
                         )
 
                         for line_idx, fallback_trans in recovered.items():
-                            if not fallback_trans:
+                            if not fallback_trans or line_idx in filled:   # filled: with the layer it repeats
                                 continue
-                            if "translations" not in parsed_srt[line_idx]:
-                                parsed_srt[line_idx]["translations"] = {}
-                            parsed_srt[line_idx]["translations"][lang_code] = fallback_trans
-                            if lang_code == primary_code:
-                                parsed_srt[line_idx]["translated"] = fallback_trans
-                            parsed_srt[line_idx]["needs_review"] = True
-                            parsed_srt[line_idx]["review_issues"] = "Translation missing — API failure (Fixed via context-aware fallback)"
-                            translated_map[line_idx] = fallback_trans
+                            rows = _write_back(
+                                parsed_srt, line_idx, fallback_trans, lang_code, primary_code,
+                                line_issues.get(line_idx),
+                            )
+                            for row in rows:
+                                reconcile_review_flags(
+                                    parsed_srt[row],
+                                    residual_issues=[RECOVERED_NOTE],
+                                    resolved_patterns=_MISSING_NOTE_PATTERNS,
+                                )
+                                translated_map[row] = fallback_trans
                             ep_dirty = True
-                            fixed_count += 1
+                            fixed_count += len((missing & set(rows)) - filled)
+                            filled.update(rows)
                             update_job(job_id, log=f"{ep_name}: Translated line {line_idx + 1} with context -> '{fallback_trans}'")
 
                     processed += len(batch)

@@ -25,11 +25,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from services.agent_workspace import layer_key, speaker_of
 from utils.ass_parser import (
-    _SONG_STYLE_RE,
     _srt_timecode_to_ms,
+    cue_speaker,
+    is_song_meta,
     is_untranslatable_text,
+    layer_key,
 )
 
 
@@ -66,14 +67,7 @@ def resolve_translate_lyrics(project_meta: Optional[Dict]) -> bool:
 
 def is_song_cue(cue: Dict) -> bool:
     """Return True if an ASS cue represents song lyrics (OP/ED/insert)."""
-    meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else None
-    if not meta:
-        return False
-    return (
-        meta.get("kind") == "lyrics"
-        or meta.get("reason") == "lyrics"
-        or bool(_SONG_STYLE_RE.search(meta.get("style") or ""))
-    )
+    return is_song_meta(cue.get("_ass"))
 
 
 def is_passthrough_cue(cue: Dict, translate_lyrics: bool = True) -> bool:
@@ -100,15 +94,6 @@ def is_translatable_cue(cue: Dict, translate_lyrics: bool = True) -> bool:
     if not orig:
         return False
     return not is_untranslatable_text(orig, kind=meta.get("kind"))
-
-
-def cue_speaker(cue: Dict) -> str:
-    """The character a spoken ASS cue's Name field names ("" for none, for labels such as "Default" or
-    "Sign", and for signs and songs)."""
-    meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else None
-    if not meta or meta.get("kind") == "sign" or is_song_cue(cue):
-        return ""
-    return speaker_of(meta)
 
 
 def cross_episode_dedup_key(

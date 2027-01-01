@@ -95,6 +95,25 @@ def normalize_post_repair_text(text: str, target_lang_code: str) -> str:
     return text
 
 
+def _kept_term_patterns(term: str) -> Tuple[re.Pattern, re.Pattern]:
+    """Patterns that find a kept term as whole words in a source line and in its translation. Kana, an Arabic
+    prefix or a Greek ending may touch the term in a translation: there only a Latin letter or a digit makes it
+    part of a longer word."""
+    body = r"\s+".join(re.escape(word) for word in term.split()).replace("'", "['’]")
+    latin = r"[0-9A-Za-z\u00C0-\u024F_]"
+    return (re.compile(rf"(?<!\w){body}(?!\w)", re.IGNORECASE),
+            re.compile(rf"(?<!{latin}){body}(?!{latin})", re.IGNORECASE))
+
+
+def _mostly_latin(visible_orig: str, visible_trans: str, glossary_index) -> bool:
+    """More than 60% Latin letters, not counting the terms the glossary leaves in the source's spelling."""
+    if _latin_ratio(visible_trans) <= 0.6:
+        return False
+    if not getattr(glossary_index, "kept_terms", ()):
+        return True
+    return _latin_ratio(glossary_index.strip_kept_terms(visible_orig, visible_trans)) > 0.6
+
+
 class _QCGlossaryIndex:
     """Combines glossary_judgment.Matcher for source-side matching with
     GlossaryTermIndex for target-side normalization and Greek stemming."""
@@ -109,6 +128,7 @@ class _QCGlossaryIndex:
     ) -> None:
         # Terms the glossary leaves in the source's spelling, casefolded: their Latin letters are right.
         self.kept_terms = frozenset(kept_terms)
+        self._kept_patterns: Optional[List[Tuple[re.Pattern, re.Pattern]]] = None
         self.entries = entries
         self._matcher = matcher
         self._target_index = target_index
@@ -132,6 +152,16 @@ class _QCGlossaryIndex:
                 matched_indices.append(idx)
         matched_indices.sort()
         return matched_indices
+
+    def strip_kept_terms(self, visible_orig: str, visible_trans: str) -> str:
+        """``visible_trans`` without the kept terms that ``visible_orig`` has, the longest first."""
+        if self._kept_patterns is None:
+            self._kept_patterns = [_kept_term_patterns(term)
+                                   for term in sorted(self.kept_terms, key=lambda t: (-len(t), t))]
+        for in_source, in_target in self._kept_patterns:
+            if in_source.search(visible_orig):
+                visible_trans = in_target.sub(" ", visible_trans)
+        return visible_trans
 
     def prepare_target(self, text: str):
         return self._target_index.prepare_target(text)
@@ -354,7 +384,7 @@ def validate_line(
     # Untranslated detection for non-Latin targets, or multi-word English in Latin targets.
     kept_terms = getattr(glossary_index, "kept_terms", ())
     visible_orig, visible_trans = _strip_tags(orig), _strip_tags(trans)
-    if check_latin and len(_strip_tags(orig).split()) >= 2 and _latin_ratio(trans) > 0.6:
+    if check_latin and len(visible_orig.split()) >= 2 and _mostly_latin(visible_orig, visible_trans, glossary_index):
         issues.append("line appears untranslated (mostly Latin characters)")
     elif check_latin and _one_word_left_in_english(visible_orig, visible_trans, profile, kept_terms):
         issues.append("line appears untranslated (mostly Latin characters)")

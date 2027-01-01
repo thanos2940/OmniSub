@@ -49,11 +49,11 @@ from utils.translation_lookup import get_entry_translation, set_entry_translatio
 # A single override block: ``{ ... }`` (non-greedy, never spans a closing brace).
 _TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
 
-# Closed ASS override block(s) starting with one or more ``{`` followed by ``\``.
-# Plain non-override braces like ``a {b} c`` do not match because no ``\`` follows ``{``,
-# and matching stops at an intervening ``{`` so an unclosed override before a braced word
-# (e.g. ``{\i1Hello {world}``) does not swallow the text between them.
-_CLOSED_OVERRIDE_RE = re.compile(r"\{+\\[^}{]*\}")
+# Closed ASS override block(s): one or more ``{``, optional blanks or comment text, then ``\``
+# (``{\i1}``, ``{ \i1}``, ``{sign\an8}``). Plain non-override braces like ``a {b} c`` do not
+# match because they hold no ``\``, and matching stops at an intervening ``{`` so an unclosed
+# override before a braced word (e.g. ``{\i1Hello {world}``) does not swallow the text between them.
+_CLOSED_OVERRIDE_RE = re.compile(r"\{+[^}{\\]*\\[^}{]*\}")
 
 # Single ASS override command inside an unclosed ``{\...`` tail:
 #   * parenthesized tags (including one level of nested parens, e.g. \t(0,500,\clip(0,0,100,100))),
@@ -85,7 +85,7 @@ _UNCLOSED_OVERRIDE_RE = re.compile(
 # ``{\an8{\i1}``, ``{\pos(960,540){\i1}``). Stops at intervening ``{`` when
 # visible text sits between an unclosed override and a later closed block.
 _TOKEN_TAG_RE = re.compile(
-    rf"(?:{_UNCLOSED_OVERRIDE_RE.pattern})?\{{+\\[^}}{{]*\}}"
+    rf"(?:{_UNCLOSED_OVERRIDE_RE.pattern})?\{{+[^}}{{\\]*\\[^}}{{]*\}}"
 )
 
 # Karaoke timing tags: \k, \K, \kf, \ko (followed by a duration digit).
@@ -806,7 +806,61 @@ def demote_fragmented_styles(entries: List[Dict]) -> int:
     return demoted
 
 
-def unify_layer_duplicates(entries: List[Dict], lang_code: Optional[str] = None) -> int:
+# ASS "Name" values that label a kind of line rather than a speaker.
+_NOT_SPEAKERS = {"sign", "signs", "ts", "typeset", "typesetting", "title", "titles", "op", "ed", "insert", "song",
+                 "songs", "lyrics", "karaoke", "kfx", "tl", "tlc", "tl note", "tn", "note", "notes", "credit",
+                 "credits", "staff", "default", "main", "top", "italics", "flashback", "eyecatch", "next episode",
+                 "preview", "logo", "text", "caption", "captions", "sfx", "fx", "music", "bgm", "on screen", "narrator",
+                 "unknown", "none", "n/a"}
+
+
+def speaker_of(meta: Optional[Dict]) -> str:
+    """The character an ASS event's Name field names ("" for none, or for labels such as "Signs" or "OP")."""
+    name = " ".join(str((meta or {}).get("name") or "").split())
+    if not name or len(name) > 40 or name.lower() in _NOT_SPEAKERS or not any(c.isalpha() for c in name):
+        return ""
+    return name
+
+
+def layer_key(slots: Dict[tuple, List[str]], base: tuple, speaker: str) -> tuple:
+    """The dedup key of a spoken line at ``base`` (its times and text). Stacked typesetting layers are one line,
+    but two *named* speakers saying the same thing at the same moment are two: the translation may differ with
+    their gender. A layer that names nobody belongs with one that does. ``slots``: this episode's lines so far."""
+    who = " ".join((speaker or "").split()).casefold()
+    known = slots.setdefault(base, [])
+    for i, name in enumerate(known):
+        if not who or not name or name == who:
+            known[i] = name or who
+            return (*base, i)
+    known.append(who)
+    return (*base, len(known) - 1)
+
+
+def is_song_meta(meta: Optional[Dict]) -> bool:
+    """True when an ASS event's metadata marks it as song lyrics (OP/ED/insert)."""
+    if not isinstance(meta, dict) or not meta:
+        return False
+    return (
+        meta.get("kind") == "lyrics"
+        or meta.get("reason") == "lyrics"
+        or bool(_SONG_STYLE_RE.search(meta.get("style") or ""))
+    )
+
+
+def cue_speaker(cue: Dict) -> str:
+    """The character a spoken ASS cue's Name field names ("" for none, for labels such as "Default" or
+    "Sign", and for signs and songs)."""
+    meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else None
+    if not meta or meta.get("kind") == "sign" or is_song_meta(meta):
+        return ""
+    return speaker_of(meta)
+
+
+def unify_layer_duplicates(
+    entries: List[Dict],
+    lang_code: Optional[str] = None,
+    primary_lang_code: Optional[str] = None,
+) -> int:
     """Make layered typesetting share ONE translation (mutates ``entries`` in place).
 
     Typesetters draw a single on-screen sign/lyric as several stacked events — a border
@@ -815,12 +869,18 @@ def unify_layer_duplicates(entries: List[Dict], lang_code: Optional[str] = None)
     border says one thing, the fill another), which renders as a broken sign. Group the
     translatable events by ``(start_ms, end_ms, visible original)`` and, for every group
     with more than one member, copy the first non-empty translation onto all of them.
+    Two *named* speakers saying the same words at the same moment are two lines
+    (``layer_key``), as in the translation-time deduplication.
+
+    ``lang_code`` scopes reads and writes to one language. With ``primary_lang_code`` the
+    primary ``translated`` field is only read or written when it holds that language.
 
     This is an OUTPUT-level fix, so it runs on the export copy in ``reconstruct_*`` — the
     editor's 1:1 ``data.json`` keeps each layer as its own row. Returns how many entries
     were rewritten (for logging/tests).
     """
     groups: Dict[Tuple, List[Dict]] = {}
+    speaker_slots: Dict[Tuple, List[str]] = {}
     for e in entries:
         meta = e.get("_ass") or {}
         if meta.get("translatable") is False:
@@ -828,13 +888,12 @@ def unify_layer_duplicates(entries: List[Dict], lang_code: Optional[str] = None)
         original = (e.get("original") or "").strip()
         if not original:
             continue
-        key = (meta.get("start_ms"), meta.get("end_ms"), original)
+        base = (meta.get("start_ms"), meta.get("end_ms"), original)
+        key = layer_key(speaker_slots, base, cue_speaker(e))
         groups.setdefault(key, []).append(e)
 
     def _text(entry: Dict) -> str:
-        if lang_code:
-            return (entry.get("translations", {}) or {}).get(lang_code) or entry.get("translated") or ""
-        return entry.get("translated") or ""
+        return get_entry_translation(entry, lang_code, primary_lang_code=primary_lang_code)
 
     rewritten = 0
     for members in groups.values():
@@ -845,9 +904,7 @@ def unify_layer_duplicates(entries: List[Dict], lang_code: Optional[str] = None)
             continue
         for m in members:
             if _text(m) != winner:
-                m["translated"] = winner
-                if lang_code:
-                    m.setdefault("translations", {})[lang_code] = winner
+                set_entry_translation(m, winner, lang_code, primary_lang_code=primary_lang_code)
                 rewritten += 1
     return rewritten
 
