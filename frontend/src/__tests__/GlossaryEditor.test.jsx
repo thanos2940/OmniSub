@@ -1,6 +1,6 @@
 import { Profiler } from 'react';
 import { render, screen, fireEvent, act } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const {
     renderedRowUids,
@@ -514,5 +514,55 @@ describe('GlossaryEditor', () => {
             toLowerCaseSpy.mockRestore();
             includesSpy.mockRestore();
         }
+    });
+});
+
+describe('GlossaryEditor row offsets (#632)', () => {
+    const Original = globalThis.Float64Array;
+    let built;
+    beforeEach(() => {
+        built = 0;
+        globalThis.Float64Array = new Proxy(Original, {
+            construct(target, args, newTarget) { built += 1; return Reflect.construct(target, args, newTarget); },
+        });
+    });
+    afterEach(() => { globalThis.Float64Array = Original; });
+
+    it('builds no offsets while a term is typed in, and builds them when other rows are listed', () => {
+        render(<GlossaryEditor glossary={{ terms: makeTerms(300) }} onSave={() => {}} />);
+        built = 0;
+        const input = screen.getByDisplayValue('Trans_3');
+        for (let i = 1; i <= 10; i += 1) fireEvent.change(input, { target: { value: `Trans_3 ${i}` } });
+        expect(input).toHaveValue('Trans_3 10');
+        expect(built).toBe(0);
+
+        fireEvent.change(screen.getByLabelText('Search the glossary'), { target: { value: 'Term_29' } });
+        expect(built).toBeGreaterThan(0);
+        expect(screen.getByDisplayValue('Term_299')).toBeInTheDocument();
+        built = 0;
+        fireEvent.change(screen.getByDisplayValue('Trans_299'), { target: { value: 'x' } });
+        expect(built).toBe(0);
+
+        fireEvent.change(screen.getByLabelText('Search the glossary'), { target: { value: '' } });
+        built = 0;
+        fireEvent.click(screen.getByRole('button', { name: /add term/i }));
+        expect(built).toBeGreaterThan(0);
+        expect(screen.getByDisplayValue('Trans_3 10')).toBeInTheDocument();
+    });
+
+    it('keeps "select all" in step with the selection while terms are edited', () => {
+        render(<GlossaryEditor glossary={{ terms: makeTerms(40) }} onSave={() => {}} />);
+        const all = screen.getByLabelText('Select all shown terms');
+        fireEvent.click(all);
+        expect(all).toBeChecked();
+        fireEvent.change(screen.getByDisplayValue('Trans_3'), { target: { value: 'edited' } });
+        expect(all).toBeChecked();
+        fireEvent.change(screen.getByLabelText('Search the glossary'), { target: { value: 'Term_1' } });
+        expect(all).toBeChecked();
+        fireEvent.click(all);
+        expect(all).not.toBeChecked();
+        fireEvent.change(screen.getByLabelText('Search the glossary'), { target: { value: '' } });
+        expect(all).not.toBeChecked();
+        expect(screen.getByText('29 selected')).toBeInTheDocument();
     });
 });

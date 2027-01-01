@@ -200,3 +200,40 @@ describe('useEpisodeQueue project scoping and in-place project switches', () => 
         expect(result.current.active.get('S02E05')).toEqual({ phase: 'queued', progress: null });
     });
 });
+
+describe('useEpisodeQueue and events that name several projects (#608)', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+        Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+        vi.clearAllMocks();
+        useWsConnected.mockReturnValue(true);
+        api.getQueue.mockResolvedValue({ status: 200, headers: { etag: 'W/"empty"' }, data: { items: [], extractions: [] } });
+    });
+    afterEach(() => vi.useRealTimers());
+
+    it.each([
+        ['another project', { project_name: 'ShowB', project_names: ['ShowB'] }, 0],
+        ['two other projects', { project_names: ['ShowB', 'ShowC'] }, 0],
+        ['no project at all', { project_names: [] }, 0],
+        ['this project among others, in another case', { project_names: ['ShowB', 'SHOWA'] }, 1],
+        ['an event for every project', { reason: 'pause' }, 1],
+    ])('%s', async (_name, data, requests) => {
+        renderHook(() => useEpisodeQueue('ShowA'));
+        await tick(0);
+        api.getQueue.mockClear();
+        act(() => dispatchEvent({ type: 'queue_updated', data }));
+        await tick(1100);
+        expect(api.getQueue).toHaveBeenCalledTimes(requests);
+    });
+
+    it('sends no request during a burst of 10 changes in another project', async () => {
+        renderHook(() => useEpisodeQueue('ShowA'));
+        await tick(0);
+        api.getQueue.mockClear();
+        for (let i = 0; i < 10; i += 1) {
+            act(() => dispatchEvent({ type: 'queue_updated', data: { project_name: 'ShowB', project_names: ['ShowB'], reason: 'progress' } }));
+            await tick(1100);
+        }
+        expect(api.getQueue).not.toHaveBeenCalled();
+    });
+});

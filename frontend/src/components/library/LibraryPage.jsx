@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useDeferredValue, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, EyeOff, Film, FolderPlus, Languages, Layers, Library, RefreshCw, Search, Settings2, Tv, Folder, X } from 'lucide-react';
 import { api } from '../../api';
@@ -10,18 +10,22 @@ import LibrarySyncModal from '../LibrarySyncModal';
 import LibraryRow from './LibraryRow';
 import NewProjectModal from './NewProjectModal';
 import AddToUniverseModal from './AddToUniverseModal';
-import { describeEnqueueResult, itemPriority } from './libraryUtils';
+import { describeEnqueueResult, itemPriority, sortLibraryEntries } from './libraryUtils';
 import { getSavedSyncOptions } from './syncOptions';
 import { seedLibraryCache } from '../../utils/libraryCache';
 
-const PRIORITY_RANK = { high: 0, normal: 1, low: 2, ignored: 3 };
 const PAGE = 200;               // rows rendered at first (and per "Show more"); a big library renders in steps
 const RELOAD_GAP_MS = 15000;    // finished episodes reload the counts at most this often
 const NO_COUNTS = {};
 const isDocumentHidden = () => typeof document !== 'undefined' && document.hidden;
 
-const byName = (a, b) => (a.show_name || a.name || '').localeCompare(b.show_name || b.name || '');
-const missingOf = (item) => Math.max(0, (item.episode_count || 0) - (item.translated_count || 0));
+const matchesStatus = (item, status, queuedProjects) => {
+    if (status === 'translated') return item.episode_count > 0 && item.translated_count >= item.episode_count;
+    if (status === 'pending') return item.episode_count > 0 && item.translated_count < item.episode_count;
+    if (status === 'no_subs') return item.episode_count === 0;
+    if (status === 'queued') return !!queuedProjects?.has(item.name);
+    return true;
+};
 
 const queueCountsEqual = (a, b) => {
     if (a === b) return true;
@@ -96,7 +100,7 @@ export default function LibraryPage() {
             if (nextEtag) etagRef.current = nextEtag;
             if (res?.status === 304) return;
             setLibrary(res.data);
-            seedLibraryCache(res.data);
+            seedLibraryCache(res.data, nextEtag ?? null);
         } catch (err) {
             if (
                 controller.signal.aborted
@@ -246,21 +250,21 @@ export default function LibraryPage() {
         [queuedProjectKey],
     );
 
+    // Sorted once per tab and sort order; a search or a filter only takes titles out. The list follows the search box
+    // at lower priority, so typing stays smooth in a big library.
+    const sortedEntries = useMemo(() => sortLibraryEntries(groups[tab] || [], sortBy), [groups, tab, sortBy]);
+    const deferredSearch = useDeferredValue(search);
     const visible = useMemo(() => {
-        let list = groups[tab] || [];
-        const q = search.trim().toLowerCase();
-        if (q) list = list.filter(i => (i.show_name || i.name || '').toLowerCase().includes(q));
-        if (filterStatus === 'translated') list = list.filter(i => i.episode_count > 0 && i.translated_count >= i.episode_count);
-        else if (filterStatus === 'pending') list = list.filter(i => i.episode_count > 0 && i.translated_count < i.episode_count);
-        else if (filterStatus === 'no_subs') list = list.filter(i => i.episode_count === 0);
-        else if (filterStatus === 'queued') list = list.filter(i => queuedProjectSet?.has(i.name));
-        if (filterPriority !== 'all') list = list.filter(i => itemPriority(i) === filterPriority);
-        const sorted = [...list];
-        if (sortBy === 'priority') sorted.sort((a, b) => (PRIORITY_RANK[itemPriority(a)] - PRIORITY_RANK[itemPriority(b)]) || byName(a, b));
-        else if (sortBy === 'missing') sorted.sort((a, b) => (missingOf(b) - missingOf(a)) || byName(a, b));
-        else sorted.sort(byName);
-        return sorted;
-    }, [groups, tab, search, filterStatus, filterPriority, sortBy, queuedProjectSet]);
+        const q = deferredSearch.trim().toLowerCase();
+        const list = [];
+        for (const { item, searchName } of sortedEntries) {
+            if (q && !searchName.includes(q)) continue;
+            if (!matchesStatus(item, filterStatus, queuedProjectSet)) continue;
+            if (filterPriority !== 'all' && itemPriority(item) !== filterPriority) continue;
+            list.push(item);
+        }
+        return list;
+    }, [sortedEntries, deferredSearch, filterStatus, filterPriority, queuedProjectSet]);
 
     const tabs = [
         { id: 'series', label: 'Series', icon: Tv, count: groups.series.length },
@@ -270,7 +274,13 @@ export default function LibraryPage() {
         { id: 'ignored', label: 'Ignored', icon: EyeOff, count: groups.ignored.length },
     ];
 
-    const changeTab = (id) => { setTab(id); setSelected(new Set()); setShown(PAGE); };
+    // Another tab, search, filter or order starts again with the first rows.
+    const showFirstPage = () => { if (shown !== PAGE) setShown(PAGE); };
+    const changeTab = (id) => { setTab(id); setSelected(new Set()); showFirstPage(); };
+    const changeSearch = (value) => { setSearch(value); showFirstPage(); };
+    const changeFilterStatus = (value) => { setFilterStatus(value); showFirstPage(); };
+    const changeFilterPriority = (value) => { setFilterPriority(value); showFirstPage(); };
+    const changeSortBy = (value) => { setSortBy(value); showFirstPage(); };
     // The first time the library arrives, open on a tab that has something in it (a library of your own
     // projects only, or only movies, should not greet you with an empty Series tab).
     const tabChosen = useRef(false);
@@ -285,17 +295,16 @@ export default function LibraryPage() {
     useEffect(() => {
         setSelected(prev => {
             if (prev.size === 0) return prev;
-            const kept = visible.filter(i => prev.has(i.name));
-            return kept.length === prev.size ? prev : new Set(kept.map(i => i.name));
+            let kept = 0;
+            for (let i = 0; i < visible.length && kept < prev.size; i += 1) {
+                if (prev.has(visible[i].name)) kept += 1;
+            }
+            if (kept === prev.size) return prev;
+            const next = new Set();
+            for (const item of visible) if (prev.has(item.name)) next.add(item.name);
+            return next;
         });
     }, [visible]);
-    // Another tab, search or filter starts again with the first rows.
-    const viewKey = `${tab}|${search}|${filterStatus}|${filterPriority}|${sortBy}`;
-    const [lastViewKey, setLastViewKey] = useState(viewKey);
-    if (lastViewKey !== viewKey) {
-        setLastViewKey(viewKey);
-        setShown(PAGE);
-    }
 
     // ------------------------------------------------------------------ actions
 
@@ -431,6 +440,7 @@ export default function LibraryPage() {
         setSearch('');
         setFilterStatus('all');
         setFilterPriority('all');
+        showFirstPage();
     };
 
     const emptyFor = () => {
@@ -522,24 +532,24 @@ export default function LibraryPage() {
                         placeholder="Search titles"
                         aria-label="Search titles"
                         value={search}
-                        onChange={e => setSearch(e.target.value)}
+                        onChange={e => changeSearch(e.target.value)}
                     />
                 </div>
-                <select className={`${INPUT} !w-auto`} aria-label="Filter by status" value={filterStatus} onChange={e => setFilterStatus(e.target.value)}>
+                <select className={`${INPUT} !w-auto`} aria-label="Filter by status" value={filterStatus} onChange={e => changeFilterStatus(e.target.value)}>
                     <option value="all">Any status</option>
                     <option value="translated">Complete</option>
                     <option value="pending">Not complete</option>
                     <option value="no_subs">No subtitles yet</option>
                     <option value="queued">In the queue</option>
                 </select>
-                <select className={`${INPUT} !w-auto`} aria-label="Filter by priority" value={filterPriority} onChange={e => setFilterPriority(e.target.value)}>
+                <select className={`${INPUT} !w-auto`} aria-label="Filter by priority" value={filterPriority} onChange={e => changeFilterPriority(e.target.value)}>
                     <option value="all">Any priority</option>
                     <option value="high">High</option>
                     <option value="normal">Normal</option>
                     <option value="low">Low</option>
                     <option value="ignored">Ignored</option>
                 </select>
-                <select className={`${INPUT} !w-auto`} aria-label="Sort" value={sortBy} onChange={e => setSortBy(e.target.value)}>
+                <select className={`${INPUT} !w-auto`} aria-label="Sort" value={sortBy} onChange={e => changeSortBy(e.target.value)}>
                     <option value="name">Sort by name</option>
                     <option value="priority">Sort by priority</option>
                     <option value="missing">Sort by most missing</option>

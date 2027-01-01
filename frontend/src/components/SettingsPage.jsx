@@ -234,11 +234,11 @@ export default function SettingsPage() {
                             <h2 className="text-lg font-semibold text-gray-900 dark:text-white">{current.label}</h2>
                             <p className="text-sm text-gray-500 dark:text-gray-400">{current.blurb}</p>
                         </div>
-                        {section === 'translation' && <TranslationSection settings={settings} onChange={onChange} runner={runner} saved={saved} />}
+                        {section === 'translation' && <TranslationSection settings={settings} onChange={onChange} runner={runner} saved={saved} status={status} />}
                         {section === 'connections' && <ConnectionsSection settings={settings} onChange={onChange} saved={saved} />}
                         {section === 'subtitles' && <SubtitlesSection settings={settings} onChange={onChange} />}
                         {section === 'automation' && <AutopilotSettings settings={settings} onChange={onChange} />}
-                        {section === 'security' && <SecuritySettings />}
+                        {section === 'security' && <SecuritySettings status={status} />}
                         {section === 'general' && <GeneralSection settings={settings} onChange={onChange} status={status} />}
 
                         {dirty && (

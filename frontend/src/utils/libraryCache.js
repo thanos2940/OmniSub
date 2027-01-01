@@ -4,6 +4,7 @@ export const LIBRARY_GROUPS = ['universes', 'series', 'movies', 'other', 'ignore
 export const DEFAULT_LIBRARY_CACHE_TTL_MS = 30_000;
 
 let cachedProjects = null;
+let cachedEtag = null;      // of the answer cachedProjects came from
 let cachedAt = 0;
 let inflightPromise = null;
 let requestSeq = 0;
@@ -33,11 +34,21 @@ export function fetchLibraryProjects({ force = false, ttlMs = DEFAULT_LIBRARY_CA
     }
 
     const seq = ++requestSeq;
-    const promise = api.getLibrary()
+    const known = cachedProjects;
+    const promise = (known !== null && cachedEtag ? api.getLibrary({ etag: cachedEtag }) : api.getLibrary())
         .then((res) => {
+            const nextEtag = res?.headers?.etag ?? res?.headers?.ETag ?? null;
+            if (res?.status === 304 && known !== null) {
+                if (seq === requestSeq) {
+                    cachedAt = Date.now();
+                    if (nextEtag) cachedEtag = nextEtag;
+                }
+                return known;
+            }
             const flattened = flattenLibraryProjects(res?.data);
             if (seq === requestSeq) {
                 cachedProjects = flattened;
+                cachedEtag = nextEtag;
                 cachedAt = Date.now();
             }
             return flattened;
@@ -52,10 +63,11 @@ export function fetchLibraryProjects({ force = false, ttlMs = DEFAULT_LIBRARY_CA
     return promise;
 }
 
-export function seedLibraryCache(data) {
+export function seedLibraryCache(data, etag = null) {
     if (!data || typeof data !== 'object') return [];
     const flattened = flattenLibraryProjects(data);
     cachedProjects = flattened;
+    cachedEtag = etag;
     cachedAt = Date.now();
     inflightPromise = null;
     requestSeq += 1;
@@ -64,6 +76,7 @@ export function seedLibraryCache(data) {
 
 export function invalidateLibraryCache() {
     cachedProjects = null;
+    cachedEtag = null;
     cachedAt = 0;
     inflightPromise = null;
     requestSeq += 1;

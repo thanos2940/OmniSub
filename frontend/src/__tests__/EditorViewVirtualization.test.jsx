@@ -583,3 +583,128 @@ describe('EditorView viewport virtualization, deferred search, and memoized head
         }
     });
 });
+
+describe('projecting one edited cue (#631)', () => {
+    const LANGS = ['Greek', 'Spanish'];
+    let reads;     // cue index -> how often its translations were looked at
+
+    // Cues that count the looks at them; an edited cue is a plain copy.
+    const countedCues = (count, over = () => ({})) => makeCues(count).map((cue, i) => {
+        const { translations, ...rest } = { ...cue, ...over(i) };
+        return { ...rest, get translations() { reads.set(i, (reads.get(i) || 0) + 1); return translations; } };
+    });
+    const serve = (cues) => {
+        api.getEpisode.mockResolvedValue({ status: 200, headers: { etag: 'e1' }, data: { data: cues, metadata: {} } });
+        api.getProject.mockResolvedValue({ status: 200, data: { name: 'Show', target_language: 'Greek', target_languages: LANGS, glossary: { terms: [] }, episodes: ['E1'] } });
+    };
+    const type = (container, index, value) => fireEvent.change(container.querySelector(`textarea[data-cue-idx="${index}"]`), { target: { value } });
+    const button = (container, text) => Array.from(container.querySelectorAll('button')).find(b => b.textContent.includes(text));
+
+    beforeEach(() => {
+        reads = new Map();
+        dialogs.confirm.mockResolvedValue(true);
+    });
+
+    it.each([['Greek', 'el'], ['Spanish', 'es']])('looks at no other cue while typing (%s)', async (language) => {
+        serve(countedCues(800));
+        const { container } = renderEpisode();
+        await flush();
+        if (language !== 'Greek') {
+            fireEvent.change(Array.from(container.querySelectorAll('select')).find(s => s.value === 'Greek'), { target: { value: language } });
+            await flush();
+            expect(container.querySelector('textarea[data-cue-idx="0"]').value).toBe('Spanish line 1');
+        }
+        type(container, 0, 'x');     // from here on cue 0 is a plain copy
+        reads.clear();
+        for (let i = 1; i <= 10; i += 1) type(container, 0, `text ${i}`);
+        expect([...reads.keys()]).toEqual([]);
+        expect(container.querySelector('textarea[data-cue-idx="0"]').value).toBe('text 10');
+        expect(container.querySelector('textarea[data-cue-idx="1"]').value).toBe(`${language} line 2`);
+    });
+
+    it('keeps the counts right as lines are emptied and filled, one by one and together', async () => {
+        const translatable = (i) => (i === 3 ? { translatable: false } : {});
+        serve(countedCues(6, translatable));
+        const { container } = renderEpisode();
+        await flush();
+        const counts = () => ['All', 'Untranslated', 'Edited'].map(l => Number(button(container, `${l} (`).textContent.match(/\((\d+)\)/)[1]));
+        const header = () => Array.from(container.querySelectorAll('button:not([data-retranslate-btn])'))
+            .map(b => b.textContent.trim()).find(t => t === 'Translate' || t === 'Retranslate');
+        expect(counts()).toEqual([6, 0, 0]);
+        expect(header()).toBe('Retranslate');
+
+        type(container, 0, '');
+        expect(counts()).toEqual([6, 1, 1]);
+        act(() => {                    // two edits in one render
+            type(container, 1, '');
+            type(container, 2, '');
+        });
+        expect(counts()[1]).toBe(3);
+        expect(header()).toBe('Translate');
+        act(() => {
+            [0, 1, 2].forEach(i => type(container, i, `again ${i}`));
+        });
+        expect(counts()[1]).toBe(0);
+        expect([0, 1, 2].map(i => container.querySelector(`textarea[data-cue-idx="${i}"]`).value)).toEqual(['again 0', 'again 1', 'again 2']);
+    });
+
+    it('projects every cue again for another language, with the edits made before', async () => {
+        serve(countedCues(5));
+        const { container } = renderEpisode();
+        await flush();
+        const values = () => Array.from(container.querySelectorAll('textarea[data-cue-idx]')).map(t => t.value);
+        const pick = async (from, to) => {
+            fireEvent.change(Array.from(container.querySelectorAll('select')).find(s => s.value === from), { target: { value: to } });
+            await flush();
+        };
+        type(container, 1, 'greek edit');
+        await pick('Greek', 'Spanish');
+        expect(values()).toEqual([1, 2, 3, 4, 5].map(i => `Spanish line ${i}`));
+        type(container, 2, 'spanish edit');
+        await pick('Spanish', 'Greek');
+        expect(values()).toEqual(['Greek line 1', 'greek edit', 'Greek line 3', 'Greek line 4', 'Greek line 5']);
+        await pick('Greek', 'Spanish');
+        expect(values()[2]).toBe('spanish edit');
+    });
+
+    describe('the hint EditorView gets', () => {
+        const COUNT = 600;
+        let touched;
+        // A cue list that notes which cues are looked at.
+        const watched = (cues) => new Proxy(cues, {
+            get(target, key, receiver) {
+                if (typeof key === 'string' && /^\d+$/.test(key)) touched.add(Number(key));
+                return Reflect.get(target, key, receiver);
+            },
+        });
+        const view = (data, dataChange) => (
+            <EditorView data={data} dataChange={dataChange} glossary={NO_TERMS} project={PROJECT} projectName="Show" episodeName="E1"
+                activeLanguage="Greek" onPatchCue={noop} onDataUpdate={noop} onSave={noop} isLoading={false} dirty={false} />
+        );
+        const NO_TERMS = { terms: [] };
+        const PROJECT = { name: 'Show', target_language: 'Greek' };
+        const noop = () => {};
+        const edit = (base) => {
+            const next = base.slice();
+            next[5] = { ...next[5], translated: '' };
+            return next;
+        };
+
+        it.each([
+            ['names the edited cue: only the rows shown are looked at', (base, data) => ({ base, data, indices: [5] }), false],
+            ['is missing: every cue is compared', () => null, true],
+            ['is about another list: every cue is compared', (base) => ({ base, data: base, indices: [1] }), true],
+        ])('%s', (_name, hint, everyCue) => {
+            touched = new Set();
+            const plain = makeCues(COUNT);
+            const base = watched(plain);
+            const { container, rerender } = render(view(base, null));
+            touched.clear();
+            const data = watched(edit(plain));
+            rerender(view(data, hint(base, data)));
+            expect(touched.has(COUNT - 1)).toBe(everyCue);
+            expect(button(container, 'Untranslated (1)')).toBeDefined();
+            expect(container.querySelector('textarea[data-cue-idx="5"]').value).toBe('');
+        });
+    });
+});

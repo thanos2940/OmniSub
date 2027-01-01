@@ -812,3 +812,51 @@ def test_schedule_retry_expected_states_cas_guard(store):
 
 
 
+
+
+# --- autopilot_updated events (#628) ---------------------------------------------------------
+
+@pytest.fixture
+def notified(monkeypatch):
+    from utils import event_broadcaster
+    calls = []
+    monkeypatch.setattr(event_broadcaster, "autopilot_changed", lambda reason, item_id=None: calls.append((reason, item_id)))
+    return calls
+
+
+def test_item_mutations_are_announced(store, clock, notified):
+    item, _ = detect(store)
+    detect(store)   # known already: nothing changed
+    assert notified == [("detected", item["id"])]
+    store.transition(item["id"], "checking")
+    assert store.transition(item["id"], "done", expected_states=("waiting",)) is None   # refused: nothing changed
+    store.schedule_retry(item["id"], "boom", 60, 3)
+    assert notified[1:] == [("checking", item["id"]), ("waiting", item["id"])]
+
+
+def test_an_upgrade_is_about_more_than_one_item(store, notified):
+    detect(store, file_id=1)
+    notified.clear()
+    detect(store, file_id=2)
+    assert notified == [("detected", None)]
+
+
+def test_prune_is_announced_only_when_something_went(store, clock, notified):
+    item, _ = detect(store)
+    store.transition(item["id"], "done")
+    notified.clear()
+    assert store.prune(90) == 0 and notified == []
+    clock.advance(days=91)
+    assert store.prune(90) == 1 and notified == [("pruned", None)]
+
+
+def test_a_failing_broadcast_does_not_stop_the_write(store, monkeypatch):
+    from utils import event_broadcaster
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("no broadcaster")
+
+    monkeypatch.setattr(event_broadcaster, "autopilot_changed", boom)
+    item, created = detect(store)
+    assert created
+    assert store.transition(item["id"], "done")["state"] == "done"

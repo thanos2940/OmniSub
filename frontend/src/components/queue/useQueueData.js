@@ -2,41 +2,18 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../api';
 import { useWsConnected } from '../../context/JobContext';
 import { usePoll } from '../../hooks/usePoll';
+import { createEtagCache } from '../../utils/etagCache';
 import { jsonEqual } from '../../utils/jsonEqual';
+import { reconcileById } from '../../utils/reconcileById';
 import { isQueueStatus } from './queueStatus';
 
 // A runner claiming an episode (agent_task_claimed) turns its row from Waiting to Translating: show that at once.
 const QUEUE_EVENTS = ['queue_updated', 'agent_submission', 'sync_completed', 'agent_runner_submitted', 'agent_task_claimed'];
 const TERMINAL_JOB_STATUSES = ['completed', 'failed', 'cancelled'];
 
-const reconcileQueueItems = (prevItems, nextItems) => {
-    const incoming = Array.isArray(nextItems) ? nextItems : [];
-    const previous = Array.isArray(prevItems) ? prevItems : [];
-    if (previous.length === 0 && incoming.length === 0) return previous;
-
-    const prevById = new Map();
-    for (let i = 0; i < previous.length; i += 1) {
-        const item = previous[i];
-        if (item && item.id !== undefined) prevById.set(item.id, item);
-    }
-
-    let sameOrderAndRefs = previous.length === incoming.length;
-    const reconciled = new Array(incoming.length);
-    for (let i = 0; i < incoming.length; i += 1) {
-        const nextItem = incoming[i];
-        const prevItem = nextItem && nextItem.id !== undefined ? prevById.get(nextItem.id) : undefined;
-        const kept = prevItem && jsonEqual(prevItem, nextItem) ? prevItem : nextItem;
-        reconciled[i] = kept;
-        if (sameOrderAndRefs && previous[i] !== kept) {
-            sameOrderAndRefs = false;
-        }
-    }
-    return sameOrderAndRefs ? previous : reconciled;
-};
-
 const reconcileQueueData = (prev, rawNext) => {
     const next = rawNext || { items: [], summary: {}, rate_limits: {} };
-    const items = reconcileQueueItems(prev.items, next.items);
+    const items = reconcileById(prev.items, next.items);
     const nextSummary = next.summary || {};
     const summary = jsonEqual(prev.summary, nextSummary) ? prev.summary : nextSummary;
     const nextRateLimits = next.rate_limits || {};
@@ -196,6 +173,7 @@ export const useQueueData = ({ toast, activeJobs, hasActiveJobs: hasActiveJobsPr
         getActiveJobsRef.current = getActiveJobs;
     }, [getActiveJobs]);
 
+    const [logAnswers] = useState(createEtagCache);
     const handleViewLogs = useCallback(async (itemId, title) => {
         try {
             let logs = [];
@@ -206,8 +184,10 @@ export const useQueueData = ({ toast, activeJobs, hasActiveJobs: hasActiveJobsPr
             if (runningJob && Array.isArray(runningJob.logs) && runningJob.logs.length > 0) {
                 logs = runningJob.logs;
             } else {
-                const res = await api.getQueueItemLogs(itemId);
-                logs = res.data.logs || [];
+                const data = await logAnswers.fetch(itemId, etag => (
+                    etag ? api.getQueueItemLogs(itemId, undefined, etag) : api.getQueueItemLogs(itemId)
+                ));
+                logs = data?.logs || [];
             }
             if (isMounted.current) {
                 setSelectedJobLogs({ title, itemId, logs });
@@ -216,7 +196,7 @@ export const useQueueData = ({ toast, activeJobs, hasActiveJobs: hasActiveJobsPr
             console.error("Failed to fetch logs:", e);
             if (toast?.error) toast.error('Failed to load task logs');
         }
-    }, [toast]);
+    }, [toast, logAnswers]);
 
     const [syncingTasks, setSyncingTasks] = useState(false);
 

@@ -9,9 +9,10 @@ import asyncio
 import time
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from utils import storage
+from utils.http_etag import conditional_json_response, etag_from_payload
 from utils.translation_queue import TranslationQueue
 from utils.rate_limiter import per_model_rate_limiter
 
@@ -22,7 +23,7 @@ _AVG_SCENES_PER_EPISODE = 8  # rough request-per-episode estimate when no histor
 # The dashboard aggregates the whole library + queue + quota; cache briefly so the
 # 10s frontend poll doesn't recompute it from scratch every time.
 _DASHBOARD_TTL = 8.0
-_dashboard_cache = {"ts": 0.0, "data": None}
+_dashboard_cache = {"ts": 0.0, "data": None, "etag": None}
 _dashboard_lock: Optional[asyncio.Lock] = None
 _dashboard_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -37,18 +38,20 @@ def _get_dashboard_lock() -> asyncio.Lock:
 
 
 @router.get("/api/dashboard")
-async def get_dashboard():
+async def get_dashboard(request: Request = None):
     now = time.time()
     if _dashboard_cache["data"] is not None and (now - _dashboard_cache["ts"]) < _DASHBOARD_TTL:
-        return _dashboard_cache["data"]
+        return conditional_json_response(request, _dashboard_cache["data"], etag=_dashboard_cache["etag"])
     async with _get_dashboard_lock():
         now = time.time()
         if _dashboard_cache["data"] is not None and (now - _dashboard_cache["ts"]) < _DASHBOARD_TTL:
-            return _dashboard_cache["data"]
+            return conditional_json_response(request, _dashboard_cache["data"], etag=_dashboard_cache["etag"])
         result = await asyncio.to_thread(_build_dashboard)
+        etag = etag_from_payload(result)
         _dashboard_cache["data"] = result
+        _dashboard_cache["etag"] = etag
         _dashboard_cache["ts"] = time.time()
-        return result
+        return conditional_json_response(request, result, etag=etag)
 
 
 def _build_dashboard():

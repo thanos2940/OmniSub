@@ -2298,7 +2298,7 @@ def test_cancel_request_batches_lookups_commits_and_reuses_mark_cancelled_record
     monkeypatch.setattr(
         TranslationQueue,
         "_changed",
-        lambda self, reason: (changed_events.append(reason), real_changed(self, reason)),
+        lambda self, reason, **scope: (changed_events.append(reason), real_changed(self, reason, **scope)),
     )
 
     real_store_get = on_demand_store.get

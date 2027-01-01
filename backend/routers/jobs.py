@@ -1,6 +1,7 @@
 import json
 from datetime import datetime
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from utils.http_etag import conditional_json_response
 from utils.jobs_manager import jobs, update_job
 from utils.translation_queue import TranslationQueue
 
@@ -8,7 +9,7 @@ router = APIRouter()
 
 
 @router.get("/jobs/{job_id}")
-def get_job(job_id: str):
+def get_job(job_id: str, request: Request = None):
     if job_id in jobs:
         if job_id.startswith("bg_"):
             # The queue row is the truth for a worker job: when the two disagree, follow the row.
@@ -26,8 +27,8 @@ def get_job(job_id: str):
                     update_job(job_id, status=final, progress=100.0 if final == "completed" else None, message=message)
             except Exception:
                 pass
-        return jobs[job_id]
-        
+        return conditional_json_response(request, jobs[job_id])
+
     # Database fallback for older or finished tasks (e.g. after server restart)
     db_id = job_id
     row = None
@@ -57,9 +58,10 @@ def get_job(job_id: str):
     if not row:
         if job_id.startswith("bg_"):
             # The row is gone (cleared or deleted): a final answer, so a client stops asking.
-            return {"id": job_id, "status": "cancelled", "progress": 0.0, "message": "Removed from the queue.",
-                    "logs": [], "result": None, "scene_status": {}, "cancelled": True, "completed_episodes": [],
-                    "failed_episodes": [], "rate_limit_hits": 0, "daily_limit_reached": False, "parent_id": None}
+            return conditional_json_response(request, {
+                "id": job_id, "status": "cancelled", "progress": 0.0, "message": "Removed from the queue.",
+                "logs": [], "result": None, "scene_status": {}, "cancelled": True, "completed_episodes": [],
+                "failed_episodes": [], "rate_limit_hits": 0, "daily_limit_reached": False, "parent_id": None})
         raise HTTPException(status_code=404, detail="Job not found")
 
     status = row["status"]
@@ -110,7 +112,7 @@ def get_job(job_id: str):
         except Exception:
             pass
 
-    return {
+    return conditional_json_response(request, {
         "id": job_id,
         "status": job_status,
         "progress": progress,
@@ -124,7 +126,7 @@ def get_job(job_id: str):
         "rate_limit_hits": 0,
         "daily_limit_reached": status == "paused_daily_limit",
         "parent_id": parent_id
-    }
+    })
 
 
 @router.post("/jobs/{job_id}/cancel")

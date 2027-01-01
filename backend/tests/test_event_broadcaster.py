@@ -459,3 +459,102 @@ async def test_benchmark_five_clients_ten_events_hung_client():
     assert median_ms < 30.0, f"Expected hung-client median latency < 30ms, got {median_ms:.2f}ms"
     assert eb._drain_task is None
     assert len(eb._pending_broadcasts) == 0
+
+
+# ---------------------------------------------------------------------------
+# queue_changed / autopilot_changed: one event per burst, with the scope of the burst (#608, #628)
+# ---------------------------------------------------------------------------
+
+def _reset_coalescing(monkeypatch, gap: float):
+    """A clean burst window of ``gap`` seconds; returns the list the events are recorded in."""
+    from utils import event_broadcaster as module
+
+    for prefix in ("_queue", "_autopilot"):
+        with getattr(module, f"{prefix}_lock"):
+            timer = getattr(module, f"{prefix}_timer")
+            if timer is not None:
+                timer.cancel()
+            setattr(module, f"{prefix}_timer", None)
+            setattr(module, f"{prefix}_last", 0.0)
+            setattr(module, f"{prefix}_global", False)
+    module._queue_projects.clear()
+    module._autopilot_items.clear()
+    module._autopilot_dirty = False
+    monkeypatch.setattr(module, "_QUEUE_EVENT_GAP", gap)
+    monkeypatch.setattr(module, "_AUTOPILOT_EVENT_GAP", gap)
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    monkeypatch.setattr(module, "broadcast_event", lambda kind, data=None: events.append((kind, dict(data or {}))))
+    return module, events
+
+
+def _wait_for(events: list, count: int, timeout: float = 3.0) -> None:
+    deadline = time.time() + timeout
+    while len(events) < count and time.time() < deadline:
+        time.sleep(0.01)
+    assert len(events) == count
+
+
+def test_queue_changed_carries_the_project_of_a_single_change(monkeypatch):
+    module, events = _reset_coalescing(monkeypatch, 0.2)
+    module.queue_changed("enqueue", project_name=" Show A ")
+    assert events == [("queue_updated", {"reason": "enqueue", "project_name": "Show A", "project_names": ["Show A"]})]
+
+
+def test_queue_changed_collects_every_project_of_a_burst_once(monkeypatch):
+    module, events = _reset_coalescing(monkeypatch, 0.2)
+    module.queue_changed("first", project_name="Show Z")
+    module.queue_changed("second", project_name="Show C")
+    module.queue_changed("third", project_names=["Show B", "show c", ""])
+    assert len(events) == 1
+    _wait_for(events, 2)
+    assert events[1] == ("queue_updated", {"reason": "third", "project_names": ["Show B", "Show C"]})
+
+    # Nothing of that burst is left for the next one.
+    time.sleep(0.25)
+    module.queue_changed("later", project_name="Show D")
+    assert events[2][1]["project_names"] == ["Show D"]
+
+
+def test_one_change_without_a_project_makes_the_burst_global(monkeypatch):
+    module, events = _reset_coalescing(monkeypatch, 0.2)
+    module.queue_changed("cancel_all")
+    assert events == [("queue_updated", {"reason": "cancel_all"})]
+    module.queue_changed("update_status", project_name="Show A")
+    module.queue_changed("clear")
+    module.queue_changed("update_status", project_name="Show B")
+    _wait_for(events, 2)
+    assert events[1] == ("queue_updated", {"reason": "update_status"})
+    # The wildcard does not stick.
+    module.queue_changed("update_status", project_name="Show B")
+    _wait_for(events, 3)
+    assert events[2][1]["project_name"] == "Show B"
+
+
+def test_autopilot_changed_sends_one_event_per_burst_with_the_item_when_there_is_one(monkeypatch):
+    module, events = _reset_coalescing(monkeypatch, 0.2)
+    module.autopilot_changed("waiting", "a")
+    for state in ("checking", "extracting", "translating"):
+        module.autopilot_changed(state, "a")
+    _wait_for(events, 2)
+    assert events == [("autopilot_updated", {"reason": "waiting", "item_id": "a"}),
+                      ("autopilot_updated", {"reason": "translating", "item_id": "a"})]
+
+    for i in range(20):
+        module.autopilot_changed("checking", f"item-{i}")
+    _wait_for(events, 3)
+    assert events[2] == ("autopilot_updated", {"reason": "checking"})   # several items: about none in particular
+
+    module.autopilot_changed("done", "a")
+    module.autopilot_changed("pruned")
+    _wait_for(events, 4)
+    assert events[3] == ("autopilot_updated", {"reason": "pruned"})
+
+
+def test_autopilot_changed_never_raises(monkeypatch):
+    module, _ = _reset_coalescing(monkeypatch, 0.0)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("no broadcaster")
+
+    monkeypatch.setattr(module, "broadcast_event", boom)
+    module.autopilot_changed("done", "a")

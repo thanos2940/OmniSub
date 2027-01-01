@@ -9,6 +9,29 @@ export function itemPriority(item) {
     return item.translation_priority || (item.arr_disabled ? 'ignored' : 'normal');
 }
 
+// The name a row shows, and sorts and searches by.
+export function displayName(item) {
+    return item.show_name || item.name || '';
+}
+
+export const missingOf = (item) => Math.max(0, (item.episode_count || 0) - (item.translated_count || 0));
+
+const PRIORITY_RANK = { high: 0, normal: 1, low: 2, ignored: 3 };
+const collator = new Intl.Collator();   // one for every comparison: localeCompare looks its rules up each time
+const byName = (a, b) => collator.compare(displayName(a), displayName(b));
+const COMPARE = {
+    name: byName,
+    priority: (a, b) => (PRIORITY_RANK[itemPriority(a)] - PRIORITY_RANK[itemPriority(b)]) || byName(a, b),
+    missing: (a, b) => (missingOf(b) - missingOf(a)) || byName(a, b),
+};
+
+// The titles of a tab in order, each with the lowercase name a search looks in: [{ item, searchName }].
+export function sortLibraryEntries(items, sortBy) {
+    return [...items]
+        .sort(COMPARE[sortBy] || byName)
+        .map(item => ({ item, searchName: displayName(item).toLowerCase() }));
+}
+
 export function isMovieItem(item) {
     return item.arr_media_type === 'movie' || item.type === 'movie';
 }

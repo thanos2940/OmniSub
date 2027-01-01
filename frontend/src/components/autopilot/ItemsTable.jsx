@@ -1,11 +1,13 @@
 import { memo, useState, useEffect, useCallback, useRef } from 'react';
 import { Search, Play, RotateCcw, SkipForward, ChevronLeft, ChevronRight, Film, Tv, Clock } from 'lucide-react';
 import { api } from '../../api';
+import { useWsConnected } from '../../context/JobContext';
 import { usePoll } from '../../hooks/usePoll';
+import { reconcileById } from '../../utils/reconcileById';
 import { Button, Card, EmptyState, INPUT, Spinner } from '../ui';
 import {
-    ACTIVE_STATES, STATE_ORDER, STATE_LABEL, SOURCE_KIND_LABEL, baseName, canCheckNow, canRetry,
-    canSkip, errorText, fmtAgo, isMissingEndpoint, itemTitle, lastEvent, reasonText,
+    ACTIVE_STATES, AUTOPILOT_EVENTS, STATE_ORDER, STATE_LABEL, SOURCE_KIND_LABEL, WS_ACTIVE_INTERVAL_MS,
+    WS_IDLE_INTERVAL_MS, baseName, canCheckNow, canRetry, canSkip, errorText, fmtAgo, isMissingEndpoint, itemTitle, lastEvent, reasonText,
 } from './autopilotMeta';
 import ItemDrawer from './ItemDrawer';
 import StateChip from './StateChip';
@@ -94,6 +96,7 @@ const ItemRow = memo(({ item, busy, onSelect, onCheckNow, onRetry, onSkip }) => 
 ItemRow.displayName = 'ItemRow';
 
 const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, activeCount = 0, hasActive }) => {
+    const wsConnected = useWsConnected();
     const [items, setItems] = useState([]);
     const [total, setTotal] = useState(0);
     const [offset, setOffset] = useState(0);
@@ -122,7 +125,9 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
     useEffect(() => { setOffset(0); }, [state]);
 
     const isActive = hasActive ?? (activeCount > 0 || items.some(i => ACTIVE_STATES.includes(i.state)));
-    const pollIntervalMs = isActive ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS;
+    const pollIntervalMs = wsConnected
+        ? (isActive ? WS_ACTIVE_INTERVAL_MS : WS_IDLE_INTERVAL_MS)
+        : (isActive ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS);
 
     const load = useCallback(async ({ signal } = {}) => {
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -152,7 +157,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
                 return;
             }
             const d = res?.data || {};
-            setItems(Array.isArray(d.items) ? d.items : []);
+            setItems(prev => reconcileById(prev, d.items));   // an unchanged item keeps its object, and its row
             setTotal(d.total ?? (d.items || []).length);
             if (hasErrorRef.current) {
                 hasErrorRef.current = false;
@@ -185,6 +190,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
     const { refresh } = usePoll(load, {
         intervalMs: pollIntervalMs,
         enabled: !unsupported,
+        refreshOn: AUTOPILOT_EVENTS,
     });
 
     useEffect(() => {

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { api, AUTH_STORAGE_KEY } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { Button, Card, Field, INPUT, Toggle } from '../ui';
+import useInDocker from './useInDocker';
 import { CopyButton, errorText, FieldGrid, Notice } from './parts';
 
 function readStoredKey() {
@@ -10,7 +11,7 @@ function readStoredKey() {
 
 // Login and the API key external apps and scripts send as X-Api-Key. Credentials are changed
 // with their own button: they are not part of the Save bar.
-export default function SecuritySettings() {
+export default function SecuritySettings({ status: systemStatus }) {
     const toast = useToast();
     const [status, setStatus] = useState(null);
     const [username, setUsername] = useState('');
@@ -38,10 +39,7 @@ export default function SecuritySettings() {
 
     // In Docker the server may not see visitors' real addresses (Docker Desktop, rootless Docker): then every
     // visitor looks local, including ones that come in through a port forward from the internet.
-    const [inDocker, setInDocker] = useState(false);
-    useEffect(() => {
-        api.getSystemStatus().then(res => setInDocker(res.data?.supervisor === 'docker')).catch(() => {});
-    }, []);
+    const inDocker = useInDocker(systemStatus);
 
     const isConfigured = status?.credentials_set !== false;
 

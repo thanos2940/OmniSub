@@ -1,6 +1,9 @@
 import { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react';
 import { api } from '../api';
 import { usePoll } from '../hooks/usePoll';
+import { createEtagCache } from '../utils/etagCache';
+import { jsonEqual } from '../utils/jsonEqual';
+import { isRunnerBusy, snapshotsSemanticallyEqual } from './activitySnapshot';
 
 // Live work on the server, as one snapshot (docs/REVIEW_activity_runner_polling_2026-10-26.md, Step 2).
 //
@@ -235,34 +238,38 @@ const toMillis = (value) => {
     return value < 1e11 ? value * 1000 : value;
 };
 
-const VOLATILE_RUNNER_KEYS = new Set(['throughput', 'eta_minutes']);
+// ---- cards keep their reference while they say the same thing, so a page watching one job does not re-render for another
 
-const stableStringify = (value, excludeKeys = null) => {
-    if (value === null || typeof value !== 'object') return JSON.stringify(value);
-    if (Array.isArray(value)) {
-        return `[${value.map(item => (item === undefined ? 'null' : stableStringify(item))).join(',')}]`;
+const reuseCard = (prev, next) => {
+    if (!prev) return next;
+    if (jsonEqual(prev.logs, next.logs)) next.logs = prev.logs;
+    if (jsonEqual(prev.metadata, next.metadata)) next.metadata = prev.metadata;
+    for (const key in next) {
+        if (!Object.is(prev[key], next[key])) return next;
     }
-    const keys = Object.keys(value).sort();
-    const parts = [];
-    for (const key of keys) {
-        if (value[key] === undefined || excludeKeys?.has(key)) continue;
-        parts.push(`${JSON.stringify(key)}:${stableStringify(value[key])}`);
-    }
-    return `{${parts.join(',')}}`;
+    return prev;
 };
 
-// Deterministic fingerprint of /api/activity excluding volatile fields (`ts`, `runner.throughput`, `runner.eta_minutes`).
-const snapshotFingerprint = (data) => {
-    const keys = Object.keys(data).sort();
-    const parts = [];
-    for (const key of keys) {
-        if (key === 'ts' || data[key] === undefined) continue;
-        const val = key === 'runner' && data[key] && typeof data[key] === 'object' && !Array.isArray(data[key])
-            ? stableStringify(data[key], VOLATILE_RUNNER_KEYS)
-            : stableStringify(data[key]);
-        parts.push(`${JSON.stringify(key)}:${val}`);
+// The previous dictionary when it holds the same cards in the same order.
+const reuseCards = (prev, next) => {
+    const prevIds = Object.keys(prev);
+    const nextIds = Object.keys(next);
+    if (prevIds.length !== nextIds.length) return next;
+    for (let i = 0; i < nextIds.length; i += 1) {
+        const id = nextIds[i];
+        if (prevIds[i] !== id || prev[id] !== next[id]) return next;
     }
-    return `{${parts.join(',')}}`;
+    return prev;
+};
+
+const startingCards = new WeakMap();   // entry -> its "Starting..." card (entries are replaced, never changed)
+const startingCardOf = (entry) => {
+    let card = startingCards.get(entry);
+    if (!card) {
+        card = startingCard(entry);
+        startingCards.set(entry, card);
+    }
+    return card;
 };
 
 export const JobProvider = ({ children }) => {
@@ -280,11 +287,11 @@ export const JobProvider = ({ children }) => {
     finalsRef.current = finals;
     const gracedRef = useRef(graced);
     gracedRef.current = graced;
-    const lastSnapshotFingerprintRef = useRef(null);
     const lastCardsRef = useRef({});            // cards of the previous snapshot, to notice what vanished
     const lastSummaryRef = useRef(null);
     const fetchingRef = useRef(new Set());
     const attemptsRef = useRef({});
+    const [jobAnswers] = useState(createEtagCache);   // the last GET /jobs/{id} of jobs that are not settled yet
     const [wsConnected, setWsConnected] = useState(false);
     const wsConnectedRef = useRef(false);
 
@@ -303,8 +310,9 @@ export const JobProvider = ({ children }) => {
         fetchingRef.current.add(id);
         const entry = startedRef.current[id];
         try {
-            const res = await api.getJob(id);
-            const s = res.data || {};
+            const s = await jobAnswers.fetch(id, etag => (
+                etag ? api.getJob(id, undefined, etag) : api.getJob(id)
+            )) || {};
             const attempts = (attemptsRef.current[id] || 0) + 1;
             attemptsRef.current[id] = attempts;
             const terminal = TERMINAL_STATUSES.includes(s.status);
@@ -312,6 +320,7 @@ export const JobProvider = ({ children }) => {
                 // The snapshot no longer lists it but the server still calls it live: look again next tick.
                 return;
             }
+            jobAnswers.forget(id);
             const project = s.project_name || entry?.metadata?.projectId || null;
             const episode = s.episode_name || entry?.metadata?.episodeName || null;
             const card = {
@@ -336,6 +345,7 @@ export const JobProvider = ({ children }) => {
             };
             setFinals(prev => ({ ...prev, [id]: card }));
         } catch (err) {
+            jobAnswers.forget(id);
             if (err?.response?.status === 404) {
                 setFinals(prev => ({
                     ...prev,
@@ -361,23 +371,26 @@ export const JobProvider = ({ children }) => {
         } finally {
             fetchingRef.current.delete(id);
         }
-    }, []);
+    }, [jobAnswers]);
 
-    const activityEtagRef = useRef(null);
+    const activityEtagRef = useRef(null);      // sent with the next request; dropped after an error
+    const shownSnapshotRef = useRef({ etag: null, data: null });   // the last snapshot put into state
 
     // ---- the snapshot poll
     const fetchActivity = useCallback(async ({ signal } = {}) => {
         try {
             const res = await api.getActivity(signal, activityEtagRef.current);
             if (res.status === 304) return;
-            if (res.headers?.etag) activityEtagRef.current = res.headers.etag;
             const data = res.data;
             if (!data || typeof data !== 'object') return;
-            const fingerprint = snapshotFingerprint(data);
-            if (fingerprint !== lastSnapshotFingerprintRef.current) {
-                lastSnapshotFingerprintRef.current = fingerprint;
-                setSnapshot(data);
-            }
+            const etag = res.headers?.etag ?? res.headers?.ETag ?? null;
+            const shown = shownSnapshotRef.current;
+            const unchanged = etag !== null && shown.etag !== null
+                ? etag === shown.etag
+                : shown.data !== null && snapshotsSemanticallyEqual(shown.data, data);
+            activityEtagRef.current = etag;
+            shownSnapshotRef.current = { etag, data: unchanged ? shown.data : data };
+            if (!unchanged) setSnapshot(data);
             setConnected(true);
         } catch (err) {
             if (!signal?.aborted) {
@@ -393,7 +406,7 @@ export const JobProvider = ({ children }) => {
         && (snapshot.jobs || []).length === 0
         && (snapshot.queue || []).length === 0
         && !hasWaitingStarted
-        && !snapshot.runner?.running;
+        && !isRunnerBusy(snapshot.runner);
 
     const { refresh } = usePoll(fetchActivity, {
         intervalMs: wsConnected && isIdle ? 60000 : 5000,
@@ -401,14 +414,25 @@ export const JobProvider = ({ children }) => {
         refreshOn: REFRESH_EVENTS,
     });
 
+    // The cards of everything the snapshot lists, built once per snapshot; an unchanged card is the previous object.
+    const liveCardsRef = useRef({});
+    const liveCards = useMemo(() => {
+        const prev = liveCardsRef.current;
+        const next = {};
+        for (const job of snapshot?.jobs || []) next[job.id] = reuseCard(prev[job.id], jobCard(job, started[job.id]));
+        for (const row of snapshot?.queue || []) {
+            const id = `bg_${row.id}`;
+            next[id] = reuseCard(prev[id], queueCard(row));
+        }
+        return reuseCards(prev, next);
+    }, [snapshot, started]);
+    liveCardsRef.current = liveCards;
+
     // Each new snapshot: notice what vanished (grace or final fetch) and what never showed up.
     useEffect(() => {
         if (!snapshot) return;
         const now = Date.now();
-        const cards = {};
-        for (const job of snapshot.jobs || []) cards[job.id] = jobCard(job, startedRef.current[job.id]);
-        for (const row of snapshot.queue || []) cards[`bg_${row.id}`] = queueCard(row);
-
+        const cards = liveCardsRef.current;
         const prev = lastCardsRef.current;
         const prevSummary = lastSummaryRef.current;
         const completedRose = !!(prevSummary && snapshot.summary
@@ -540,8 +564,9 @@ export const JobProvider = ({ children }) => {
             return next;
         });
         delete attemptsRef.current[id];
+        jobAnswers.forget(id);
         refresh();
-    }, [updateStarted, refresh]);
+    }, [updateStarted, refresh, jobAnswers]);
 
     const removeJob = useCallback((jobId) => {
         const id = String(jobId);
@@ -856,15 +881,12 @@ export const JobProvider = ({ children }) => {
     }, [fetchFinal]);
 
     // ---- what the panel and the pages see: a dict keyed by id, as it always was
+    const activeJobsRef = useRef({});
     const activeJobs = useMemo(() => {
         const now = Math.max(clock, Date.now());
         const out = {};
-        for (const job of snapshot?.jobs || []) {
-            if (!hidden[job.id]) out[job.id] = jobCard(job, started[job.id]);
-        }
-        for (const row of snapshot?.queue || []) {
-            const id = `bg_${row.id}`;
-            if (!hidden[id]) out[id] = queueCard(row);
+        for (const [id, card] of Object.entries(liveCards)) {
+            if (!hidden[id]) out[id] = card;
         }
         for (const [id, g] of Object.entries(graced)) {
             if (!out[id] && !hidden[id] && g.until > now) out[id] = g.card;
@@ -874,10 +896,11 @@ export const JobProvider = ({ children }) => {
         }
         for (const [id, entry] of Object.entries(started)) {
             if (out[id] || finals[id]) continue;
-            if (now - entry.started_at < STARTING_WINDOW_MS) out[id] = startingCard(entry);
+            if (now - entry.started_at < STARTING_WINDOW_MS) out[id] = startingCardOf(entry);
         }
-        return out;
-    }, [snapshot, started, finals, graced, hidden, clock]);
+        return reuseCards(activeJobsRef.current, out);
+    }, [liveCards, started, finals, graced, hidden, clock]);
+    activeJobsRef.current = activeJobs;
 
     // Hidden ids are forgotten once the server stops listing them.
     useEffect(() => {

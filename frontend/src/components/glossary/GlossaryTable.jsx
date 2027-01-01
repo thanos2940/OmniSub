@@ -7,6 +7,7 @@ const DEFAULT_ALL_TYPES = ['Character', 'Location', 'Organization', 'Object', 'T
 
 const GlossaryTable = forwardRef(function GlossaryTable({
     filteredTerms,
+    filteredStructureVersion,   // unchanged while the same terms are listed in the same order; optional
     selectedTerms,
     toggleSelectTerm,
     toggleSelectAllFiltered,
@@ -30,10 +31,15 @@ const GlossaryTable = forwardRef(function GlossaryTable({
 
     // An empty glossary is not the same as a filter that hides everything: say which one it is.
     const empty = totalTerms === 0;
-    const allFilteredSelected = useMemo(
-        () => filteredTerms.length > 0 && selectedTerms.size >= filteredTerms.length && filteredTerms.every(t => selectedTerms.has(t.term._uid)),
-        [filteredTerms, selectedTerms]
-    );
+    // Typing in a term replaces filteredTerms, not which terms it lists: what depends on the latter keys on layoutKey.
+    const layoutKey = filteredStructureVersion ?? filteredTerms;
+    const filteredTermsRef = useRef(filteredTerms);
+    filteredTermsRef.current = filteredTerms;
+    const allFilteredSelected = useMemo(() => {
+        void layoutKey;
+        const listed = filteredTermsRef.current;
+        return listed.length > 0 && selectedTerms.size >= listed.length && listed.every(t => selectedTerms.has(t.term._uid));
+    }, [layoutKey, selectedTerms]);
     const handleToggleDiff = useCallback((uid, isOpen) => {
         setExpandedDiffUid(isOpen ? null : uid);
     }, [setExpandedDiffUid]);
@@ -46,6 +52,7 @@ const GlossaryTable = forwardRef(function GlossaryTable({
         scrollToTop,
     } = useVirtualRows({
         items: filteredTerms,
+        layoutKey,
         scrollRef,
         tbodyRef,
         measureKey: expandedDiffUid,

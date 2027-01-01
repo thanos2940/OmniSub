@@ -1,13 +1,19 @@
 import { useState, useCallback, useRef } from 'react';
 import { api } from '../../api';
+import { useWsConnected } from '../../context/JobContext';
 import { usePoll } from '../../hooks/usePoll';
-import { ACTIVE_STATES, isMissingEndpoint, errorText, setTargetLanguage } from './autopilotMeta';
+import {
+    ACTIVE_STATES, AUTOPILOT_EVENTS, WS_ACTIVE_INTERVAL_MS, WS_IDLE_INTERVAL_MS, isMissingEndpoint, errorText,
+    setTargetLanguage,
+} from './autopilotMeta';
 
 const IDLE_INTERVAL_MS = 30000;
 
-// Polls GET /api/autopilot/status through usePoll: fast while active or starting, slow when idle,
+// Polls GET /api/autopilot/status through usePoll: fast while active or starting, slow when idle, slower still while
+// the WebSocket announces the changes (they refresh it at once),
 // and stopped immediately on HTTP 404 (`unsupported`: older backend without autopilot routes).
 export default function useAutopilotStatus(intervalMs = 5000, idleIntervalMs = IDLE_INTERVAL_MS) {
+    const wsConnected = useWsConnected();
     const [status, setStatus] = useState(null);
     const [unsupported, setUnsupported] = useState(false);
     const [error, setError] = useState('');
@@ -18,7 +24,9 @@ export default function useAutopilotStatus(intervalMs = 5000, idleIntervalMs = I
 
     const activeCount = ACTIVE_STATES.reduce((sum, s) => sum + (status?.counts?.[s] || 0), 0);
     const starting = Boolean(status?.enabled === true && status?.running === false);
-    const pollIntervalMs = (!status || activeCount > 0 || starting) ? intervalMs : idleIntervalMs;
+    const activeMs = wsConnected && status ? Math.max(intervalMs, WS_ACTIVE_INTERVAL_MS) : intervalMs;
+    const idleMs = wsConnected ? Math.max(idleIntervalMs, WS_IDLE_INTERVAL_MS) : idleIntervalMs;
+    const pollIntervalMs = (!status || activeCount > 0 || starting) ? activeMs : idleMs;
 
     const fetchStatus = useCallback(async ({ signal } = {}) => {
         try {
@@ -66,6 +74,7 @@ export default function useAutopilotStatus(intervalMs = 5000, idleIntervalMs = I
     const { refresh } = usePoll(fetchStatus, {
         intervalMs: pollIntervalMs,
         enabled: !unsupported,
+        refreshOn: AUTOPILOT_EVENTS,
     });
 
     return { status, unsupported, error, loading, refresh, setStatus };

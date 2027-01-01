@@ -12,7 +12,7 @@ import inspect
 import logging
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple
 from fastapi import WebSocket
 
 logger = logging.getLogger("omnisub.events")
@@ -271,26 +271,56 @@ _queue_lock = threading.Lock()
 _queue_last = 0.0
 _queue_timer: Optional[threading.Timer] = None
 _queue_reason = ""
+_queue_projects: Dict[str, str] = {}   # projects of the burst: case-folded name -> name
+_queue_global = False                  # a change of the burst named no project: the event is for every project
 
 
-def queue_changed(reason: str, **data: Any) -> None:
+def queue_changed(
+    reason: str,
+    *,
+    project_name: Optional[str] = None,
+    project_names: Optional[Iterable[str]] = None,
+    **data: Any,
+) -> None:
     """Broadcast ``queue_updated`` for a change to the translation queue, at most once per
-    ``_QUEUE_EVENT_GAP``; a change inside the gap is sent when the gap ends (never dropped)."""
-    global _queue_last, _queue_timer, _queue_reason
+    ``_QUEUE_EVENT_GAP``; a change inside the gap is sent when the gap ends (never dropped).
+
+    The event carries the projects of every change in the burst: ``project_names``, and ``project_name`` too when
+    there is only one. A change without a project concerns the whole queue, and its burst is sent without either
+    field, which every listener takes as its own."""
+    global _queue_last, _queue_timer, _queue_reason, _queue_global
 
     def fire() -> None:
-        global _queue_last, _queue_timer
+        global _queue_last, _queue_timer, _queue_global
         with _queue_lock:
             _queue_last = time.time()
             _queue_timer = None
             why = _queue_reason
+            names = sorted(_queue_projects.values())
+            everything = _queue_global
+            _queue_projects.clear()
+            _queue_global = False
+        if not names and not everything:
+            return  # another call sent this burst in the meantime
+        scope: Dict[str, Any] = {}
+        if not everything:
+            scope["project_names"] = names
+            if len(names) == 1:
+                scope["project_name"] = names[0]
         try:
-            broadcast_event("queue_updated", {"reason": why, **data})
+            broadcast_event("queue_updated", {"reason": why, **data, **scope})
         except Exception as exc:  # events are best effort
             logger.debug(f"queue_updated not sent: {exc}")
 
+    affected = [str(name).strip() for name in (project_name, *(project_names or ())) if name]
+    affected = [name for name in affected if name]
     with _queue_lock:
         _queue_reason = reason
+        if affected:
+            for name in affected:
+                _queue_projects.setdefault(name.casefold(), name)
+        else:
+            _queue_global = True
         wait = _QUEUE_EVENT_GAP - (time.time() - _queue_last)
         if wait <= 0:
             pending = False
@@ -302,3 +332,64 @@ def queue_changed(reason: str, **data: Any) -> None:
             pending = True
     if not pending:
         fire()
+
+
+# ------------------------------------------------------------------ coalesced "the autopilot changed" event
+
+_AUTOPILOT_EVENT_GAP = 0.5   # seconds: one tick moves several items, and each item through several states
+_autopilot_lock = threading.Lock()
+_autopilot_last = 0.0
+_autopilot_timer: Optional[threading.Timer] = None
+_autopilot_reason = ""
+_autopilot_items: Set[str] = set()   # items of the burst
+_autopilot_global = False            # a change of the burst named no item
+_autopilot_dirty = False
+
+
+def autopilot_changed(reason: str, item_id: Optional[str] = None) -> None:
+    """Broadcast ``autopilot_updated`` for a change to the autopilot's items or loops, at most once per
+    ``_AUTOPILOT_EVENT_GAP`` (the rules of ``queue_changed``). Best effort: it never raises.
+
+    ``item_id`` is sent only when the whole burst was about that one item; an event without it may be about any."""
+    global _autopilot_timer, _autopilot_reason, _autopilot_global, _autopilot_dirty
+
+    def fire() -> None:
+        global _autopilot_last, _autopilot_timer, _autopilot_global, _autopilot_dirty
+        with _autopilot_lock:
+            _autopilot_last = time.time()
+            _autopilot_timer = None
+            dirty, _autopilot_dirty = _autopilot_dirty, False
+            data: Dict[str, Any] = {"reason": _autopilot_reason}
+            if len(_autopilot_items) == 1 and not _autopilot_global:
+                data["item_id"] = next(iter(_autopilot_items))
+            _autopilot_items.clear()
+            _autopilot_global = False
+        if dirty:
+            broadcast_event("autopilot_updated", data)
+
+    def fire_quietly() -> None:
+        try:
+            fire()
+        except Exception as exc:
+            logger.debug(f"autopilot_updated not sent: {exc}")
+
+    try:
+        with _autopilot_lock:
+            _autopilot_reason = reason
+            _autopilot_dirty = True
+            if item_id:
+                _autopilot_items.add(str(item_id))
+            else:
+                _autopilot_global = True
+            wait = _AUTOPILOT_EVENT_GAP - (time.time() - _autopilot_last)
+            if wait > 0:
+                if _autopilot_timer is None:
+                    timer = threading.Timer(wait, fire_quietly)
+                    timer.daemon = True
+                    timer.start()
+                    _autopilot_timer = timer
+                return
+    except Exception as exc:
+        logger.debug(f"autopilot_updated not scheduled: {exc}")
+        return
+    fire_quietly()

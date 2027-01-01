@@ -4,6 +4,7 @@ import ModelCombobox from './ModelCombobox';
 import QualityTools from './project/QualityTools';
 import { Button, Checkbox, Field, INPUT, Modal } from './ui';
 import { errorText, Slider } from './settings/parts';
+import { fetchLibraryProjects, invalidateLibraryCache } from '../utils/libraryCache';
 
 const DEFAULTS = {
     translation_model: '',
@@ -53,15 +54,14 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
 
     useEffect(() => {
         if (!isOpen) return;
+        // The library's lean index (names, types, links), not every project's full metadata. The title itself and
+        // the titles that share it are left out: picking one would make a loop.
+        fetchLibraryProjects().then(all => {
+            setAllProjects(all
+                .filter(p => p.name !== project?.name && p.parent_project !== project?.name && p.type !== 'episode')
+                .sort((a, b) => a.name.localeCompare(b.name)));
+        }).catch(() => setAllProjects([]));
         import('../api').then(({ api }) => {
-            // The library's lean index (names, types, links), not every project's full metadata. The title itself and
-            // the titles that share it are left out: picking one would make a loop.
-            api.getLibrary().then(res => {
-                const all = ['universes', 'series', 'movies', 'other', 'ignored'].flatMap(g => res.data?.[g] || []);
-                setAllProjects(all
-                    .filter(p => p.name !== project?.name && p.parent_project !== project?.name && p.type !== 'episode')
-                    .sort((a, b) => a.name.localeCompare(b.name)));
-            }).catch(() => setAllProjects([]));
             api.getSettings().then(res => {
                 const g = res.data;
                 setGlobalSettings(g);
@@ -124,7 +124,9 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
                 const { api } = await import('../api');
                 await api.updateProject(project.name, { target_languages: uniqueLangs });
             }
-            if ((await onSave(settings, parentProject || null)) !== false) onClose();   // onSave reports its own failure
+            const ok = (await onSave(settings, parentProject || null)) !== false;   // onSave reports its own failure
+            invalidateLibraryCache();   // it lists which title shares whose glossary
+            if (ok) onClose();
         } catch (err) {
             console.error('Failed to save the show settings', err);
             toast?.error?.(errorText(err, 'Could not save the show settings.'));

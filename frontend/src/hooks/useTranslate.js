@@ -240,14 +240,18 @@ export function useEpisodeQueue(projectName, onSettled) {
 
     const matchesProject = useCallback((detail) => {
         if (!projectName) return false;
-        const eventProject = [
+        const named = [
             detail?.data?.project_name,
             detail?.data?.project,
             detail?.project_name,
             detail?.project,
-        ].find(v => v != null && String(v).trim() !== '');
-        if (eventProject === undefined) return true;
-        return String(eventProject).trim().toLowerCase() === String(projectName).trim().toLowerCase();
+        ].filter(v => v != null && String(v).trim() !== '');
+        const lists = [detail?.data?.project_names, detail?.project_names].filter(Array.isArray);
+        // An event that names no project is about every project; an empty list is about none.
+        if (named.length === 0 && lists.length === 0) return true;
+        const mine = String(projectName).trim().toLowerCase();
+        const isMine = v => String(v ?? '').trim().toLowerCase() === mine;
+        return named.some(isMine) || lists.some(list => list.some(isMine));
     }, [projectName]);
 
     // A page about one show: its queue rows change on events, so a 60 s safety net is enough while idle on a live

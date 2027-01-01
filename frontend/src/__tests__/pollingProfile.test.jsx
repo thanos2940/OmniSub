@@ -236,7 +236,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         expect(MockWebSocket.instances).toHaveLength(socketsBeforeHideWindow + 1);
     });
 
-    it('cuts idle visible ActivityPage (agent engine, queue tab) from 40 req/min to 4 req/min and gates runner log polling', async () => {
+    it('cuts idle visible ActivityPage (agent engine, queue tab) from 40 req/min to 2 req/min and gates runner log polling', async () => {
         renderApp('/activity', <ActivityPage />);
         await tick(0);
         act(() => { MockWebSocket.instances[0]?.open(); });
@@ -253,13 +253,13 @@ describe('Visibility pause and adaptive idle polling profile', () => {
             activity: 1,       // 60s WS-idle safety net (down from 12)
             runner: 0,         // stopped & log drawer closed (down from 20)
             queue: 1,          // 60s WS-idle safety net (down from 6)
-            reviewCount: 1,    // 60s TopBar
-            updateStatus: 1,   // 60s TopBar
+            reviewCount: 0,    // event-driven while the WS is open
+            updateStatus: 0,   // every 15 min
             events: 0,         // WS open
             autopilotStatus: 0,
             autopilotItems: 0,
         });
-        expect(totalRequests(idleCounts)).toBe(4);
+        expect(totalRequests(idleCounts)).toBe(2);
 
         // While the log drawer is closed a routine log line fetches nothing; an error still does (lastError)
         const logEvent = (level) => act(() => {
@@ -315,7 +315,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         const idleCounts = countPeriodicRequests();
         expect(idleCounts.runner).toBe(0);
         expect(idleCounts.queue).toBe(1);
-        expect(totalRequests(idleCounts)).toBe(4);
+        expect(totalRequests(idleCounts)).toBe(2);
     });
 
     it('cuts idle visible Editor view (useEpisodeQueue) from 4 queue polls/min to 1/min when WS is open and reverts to 15s on close', async () => {
@@ -332,13 +332,13 @@ describe('Visibility pause and adaptive idle polling profile', () => {
             activity: 1,       // 60s WS-idle safety net
             runner: 0,
             queue: 1,          // 60s WS-idle safety net (down from 4)
-            reviewCount: 1,    // 60s TopBar
-            updateStatus: 1,   // 60s TopBar
+            reviewCount: 0,    // event-driven while the WS is open
+            updateStatus: 0,   // every 15 min
             events: 0,         // WS open
             autopilotStatus: 0,
             autopilotItems: 0,
         });
-        expect(totalRequests(idleCounts)).toBe(4);
+        expect(totalRequests(idleCounts)).toBe(2);
 
         // Closing the WebSocket immediately reverts idle useEpisodeQueue polling to 15s (4 req/min)
         act(() => { MockWebSocket.instances[0]?.close(); });
@@ -364,13 +364,13 @@ describe('Visibility pause and adaptive idle polling profile', () => {
             activity: 1,        // 60s WS-idle safety net
             runner: 0,          // stopped & log drawer closed
             queue: 0,           // paused on autopilot tab (down from 6)
-            reviewCount: 1,     // 60s TopBar
-            updateStatus: 1,    // 60s TopBar
+            reviewCount: 0,     // event-driven while the WS is open
+            updateStatus: 0,    // every 15 min
             events: 0,
-            autopilotStatus: 2, // 30s idle AutopilotPanel (down from 12)
-            autopilotItems: 2,  // 30s idle ItemsTable (down from 12)
+            autopilotStatus: 1, // 60s safety net under autopilot_updated (down from 12)
+            autopilotItems: 1,  // 60s safety net under autopilot_updated (down from 12)
         });
-        expect(totalRequests(autopilotCounts)).toBe(7);
+        expect(totalRequests(autopilotCounts)).toBe(3);
 
         // Neither queue events nor coming back to the browser tab fetch the queue while on the autopilot tab
         api.getQueue.mockResolvedValue({
@@ -418,7 +418,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         expect(api.getQueue).not.toHaveBeenCalled();
     });
 
-    it('keeps the review count at 1 request per minute through queue_updated bursts and refreshes on review events', async () => {
+    it('sends no review count request through queue_updated bursts and refreshes on review events', async () => {
         renderApp('/', <div />);
         await tick(0);
         act(() => { MockWebSocket.instances[0]?.open(); });
@@ -432,7 +432,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
             send('queue_updated');
             await tick(500);
         }
-        expect(api.getGlobalReviewCount).toHaveBeenCalledTimes(1);   // the 60 s fallback
+        expect(api.getGlobalReviewCount).toHaveBeenCalledTimes(0);
 
         for (const type of ['review_updated', 'agent_submission', 'task_completed', 'sync_completed']) {
             api.getGlobalReviewCount.mockClear();
@@ -440,5 +440,50 @@ describe('Visibility pause and adaptive idle polling profile', () => {
             await tick(1100);
             expect(api.getGlobalReviewCount, type).toHaveBeenCalledTimes(1);
         }
+    });
+});
+
+describe('TopBar requests (#643)', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+        MockWebSocket.instances = [];
+        vi.stubGlobal('WebSocket', MockWebSocket);
+        Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+        localStorage.clear();
+        vi.clearAllMocks();
+        setupDefaultMocks();
+    });
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+    const counts = () => [api.getGlobalReviewCount.mock.calls.length, api.getUpdateStatus.mock.calls.length];
+
+    it('asks for nothing in 10 minutes with the WebSocket, for updates at 15, and for the count on reconnect', async () => {
+        renderApp('/', <div />);
+        await tick(0);
+        expect(counts()).toEqual([1, 1]);
+        act(() => { MockWebSocket.instances[0].open(); });
+        await tick(0);
+        clearApiCounts();
+        await tick(10 * 60 * 1000);
+        expect(counts()).toEqual([0, 0]);
+        await tick(5 * 60 * 1000);
+        expect(counts()).toEqual([0, 1]);
+
+        // Without it the count is polled once a minute; what was missed is read once it is back.
+        act(() => { MockWebSocket.instances.at(-1).close(); });
+        await tick(0);
+        clearApiCounts();
+        await tick(60000);
+        expect(counts()[0]).toBe(1);
+
+        expect(MockWebSocket.instances).toHaveLength(2);   // the new connection, still opening
+        clearApiCounts();
+        act(() => { MockWebSocket.instances.at(-1).open(); });
+        await tick(0);
+        expect(counts()[0]).toBe(1);
+        await tick(60000);
+        expect(counts()[0]).toBe(1);
     });
 });

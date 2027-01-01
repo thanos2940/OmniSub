@@ -26,6 +26,11 @@ vi.mock('../api', () => ({
     },
 }));
 
+vi.mock('../components/library/libraryUtils', async (importOriginal) => {
+    const mod = await importOriginal();
+    return { ...mod, sortLibraryEntries: vi.fn(mod.sortLibraryEntries) };
+});
+
 const TestJobActionsContext = createContext(null);
 const TestJobStoreContext = createContext(null);
 
@@ -68,6 +73,7 @@ vi.mock('../components/project/modals/EmbeddedTracksModal', () => ({ default: Em
 import { api } from '../api';
 import CommandPalette from '../components/CommandPalette';
 import LibraryPage from '../components/library/LibraryPage';
+import { sortLibraryEntries } from '../components/library/libraryUtils';
 import { getCachedLibraryProjects, invalidateLibraryCache } from '../utils/libraryCache';
 
 const flush = () => act(async () => {
@@ -685,5 +691,73 @@ describe('LibraryPage JobContext selector isolation and modal guards', () => {
             open: true,
             defaultLanguage: 'French',
         });
+    });
+});
+
+describe('LibraryPage search over a sorted list (#640)', () => {
+    const shownTitles = () => Array.from(document.querySelectorAll('li a'), a => a.textContent).filter(t => /^(Title|Éclair|alpha|Beta)/.test(t));
+    // By attribute: getByLabelText takes seconds over a few hundred rows.
+    const change = (label, value) => fireEvent.change(document.querySelector(`[aria-label="${label}"]`), { target: { value } });
+    const search = (value) => change('Search titles', value);
+    const load = async (series) => {
+        api.getLibrary.mockResolvedValue({ data: { ...sampleLibrary, series } });
+        renderLibrary();
+        await flush();
+    };
+    const title = (name, over = {}) => ({ name, show_name: name, episode_count: 10, translated_count: 0, arr_source: 'sonarr', ...over });
+
+    beforeEach(() => {
+        invalidateLibraryCache();
+        api.getArrStatus.mockResolvedValue({ data: { sonarr: { configured: true }, radarr: { configured: false } } });
+        api.getSettings.mockResolvedValue({ data: { default_target_language: 'Greek' } });
+    });
+
+    it('does not sort while a title is searched, and shows the matches in order', async () => {
+        await load(Array.from({ length: 300 }, (_, i) => title(`Title ${String(299 - i).padStart(3, '0')}`)));
+        sortLibraryEntries.mockClear();
+        for (const text of ['t', 'ti', 'title 29', 'TITLE 29']) search(text);
+        expect(sortLibraryEntries).not.toHaveBeenCalled();
+        expect(shownTitles()).toEqual(Array.from({ length: 10 }, (_, i) => `Title 29${i}`));
+        change('Sort', 'priority');
+        expect(sortLibraryEntries).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts again with the first 200 rows after a search, a filter or another order', async () => {
+        await load(Array.from({ length: 450 }, (_, i) => title(`Title ${String(i).padStart(3, '0')}`)));
+        const more = () => fireEvent.click(Array.from(document.querySelectorAll('button')).find(b => b.textContent.startsWith('Show 200 more of')));
+        expect(shownTitles()).toHaveLength(200);
+        for (const narrow of [
+            () => search('title'),
+            () => change('Filter by status', 'pending'),
+            () => change('Sort', 'missing'),
+        ]) {
+            more();
+            expect(shownTitles()).toHaveLength(400);
+            narrow();
+            expect(shownTitles()).toHaveLength(200);
+        }
+    }, 20000);
+
+    it('deselects a title the search hides', async () => {
+        await load([title('alpha'), title('Beta')]);
+        fireEvent.click(screen.getByLabelText('Select alpha'));
+        fireEvent.click(screen.getByLabelText('Select Beta'));
+        search('alp');
+        search('');
+        expect(screen.getByLabelText('Select alpha')).toBeChecked();
+        expect(screen.getByLabelText('Select Beta')).not.toBeChecked();
+    });
+
+    it('orders by name as localeCompare does, and by priority and missing lines before the name', () => {
+        const items = [
+            title('Zeta', { translation_priority: 'high', translated_count: 9 }), title('alpha', { translation_priority: 'low' }),
+            title('Éclair'), title('Beta', { translated_count: 9 }), { name: 'dir', show_name: '', episode_count: 20 },
+        ];
+        const order = (by) => sortLibraryEntries(items, by).map(e => e.item.name);
+        const names = items.map(i => i.name);
+        expect(order('name')).toEqual([...names].sort((a, b) => a.localeCompare(b)));
+        expect(order('priority')).toEqual(['Zeta', 'Beta', 'dir', 'Éclair', 'alpha']);
+        expect(order('missing')).toEqual(['dir', 'alpha', 'Éclair', 'Beta', 'Zeta']);
+        expect(items.map(i => i.name)).toEqual(names);   // the page's list is left alone
     });
 });

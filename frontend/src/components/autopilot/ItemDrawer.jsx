@@ -1,11 +1,12 @@
 import { memo, useState, useEffect, useCallback, useRef, useId } from 'react';
 import { X, Play, RotateCcw, SkipForward } from 'lucide-react';
 import { api } from '../../api';
+import { useWsConnected } from '../../context/JobContext';
 import { usePoll } from '../../hooks/usePoll';
 import { Button, DialogShell, IconButton, Spinner } from '../ui';
 import {
-    ACTIVE_STATES, SOURCE_KIND_LABEL, asList, canCheckNow, canRetry, canSkip, errorText, fmtDateTime,
-    isMissingEndpoint, itemTitle, reasonText,
+    ACTIVE_STATES, AUTOPILOT_EVENTS, SOURCE_KIND_LABEL, WS_ACTIVE_INTERVAL_MS, asList, canCheckNow, canRetry, canSkip,
+    errorText, fmtDateTime, isMissingEndpoint, itemTitle, reasonText,
 } from './autopilotMeta';
 import StateChip from './StateChip';
 import WaitingCountdown from './WaitingCountdown';
@@ -20,6 +21,7 @@ const Row = ({ label, children }) => (
 );
 
 const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
+    const wsConnected = useWsConnected();
     const [item, setItem] = useState(null);
     const [error, setError] = useState('');
     const [notFound, setNotFound] = useState(false);
@@ -30,7 +32,7 @@ const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
     const titleId = useId();
 
     const isActive = Boolean(item && ACTIVE_STATES.includes(item.state));
-    const pollIntervalMs = isActive ? ACTIVE_INTERVAL_MS : null;
+    const pollIntervalMs = isActive ? (wsConnected ? WS_ACTIVE_INTERVAL_MS : ACTIVE_INTERVAL_MS) : null;
 
     const load = useCallback(async ({ signal } = {}) => {
         try {
@@ -65,9 +67,17 @@ const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
         }
     }, [itemId]);
 
+    // An event without an item_id is about several items, this one maybe among them.
+    const isAboutThisItem = useCallback((detail) => {
+        const changedId = detail?.data?.item_id ?? detail?.item_id;
+        return changedId == null || String(changedId) === String(itemId);
+    }, [itemId]);
+
     const { refresh } = usePoll(load, {
         intervalMs: pollIntervalMs,
         enabled: Boolean(itemId) && !notFound,
+        refreshOn: AUTOPILOT_EVENTS,
+        eventFilter: isAboutThisItem,
     });
 
     useEffect(() => {

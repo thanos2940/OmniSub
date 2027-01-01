@@ -515,3 +515,24 @@ describe('QueueLogsModal virtualization, copy, and ActivityPage polling isolatio
         expect(screen.getByText('[queue] Translating batch 1')).toBeInTheDocument();
     });
 });
+
+describe('log viewers and new lines (#642)', () => {
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('QueueLogsModal looks at the new lines only, and at all of another log', () => {
+        const lines = makeJobLines(1000);
+        const view = (title, rows) => <QueueLogsModal logs={{ title, lines: rows }} onClose={noop} />;
+        const noop = () => {};
+        const counter = trackLineClassRegex(QUEUE_MODAL_REGEX_SOURCES);
+        const { rerender } = render(view('Job 1', lines));
+        expect(counter.calls).toBeGreaterThanOrEqual(1000);
+        counter.calls = 0;
+        rerender(view('Job 1', [...lines, '[job] one more', '[job] and another']));
+        expect(counter.calls).toBeGreaterThanOrEqual(2);
+        expect(counter.calls).toBeLessThanOrEqual(6);
+        counter.calls = 0;
+        rerender(view('Job 2', ['[other] first', '[other] second failed']));
+        expect(screen.getByText('[other] second failed').className).toMatch(/rose/);
+        expect(screen.queryByText('[job] one more')).toBeNull();
+    });
+});

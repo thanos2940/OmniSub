@@ -24,6 +24,7 @@ import { api } from '../api';
 import { JobProvider, useJobs } from '../context/JobContext';
 import { useQueueData } from '../components/queue/useQueueData';
 import useRunnerStatus from '../components/activity/useRunnerStatus';
+import { useJobLogs } from '../components/activity/useLiveWork';
 import TopBar from '../components/TopBar';
 
 const tick = async (ms) => {
@@ -368,14 +369,14 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         expect(api.getUpdateStatus.mock.calls[0][1]).toBeNull();
         expect(screen.getAllByLabelText('An update is available').length).toBeGreaterThan(0);
 
-        // Next poll at 60s sends W/"upd-1", receives 304 -> indicator stays visible (not cleared!)
-        await tick(60000);
+        // Next poll at 15 min sends W/"upd-1", receives 304 -> indicator stays visible (not cleared!)
+        await tick(15 * 60 * 1000);
         expect(api.getUpdateStatus).toHaveBeenCalledTimes(2);
         expect(api.getUpdateStatus.mock.calls[1][1]).toBe('W/"upd-1"');
         expect(screen.getAllByLabelText('An update is available').length).toBeGreaterThan(0);
 
         // Next poll returns 200 with update_available: false -> indicator clears
-        await tick(60000);
+        await tick(15 * 60 * 1000);
         expect(api.getUpdateStatus).toHaveBeenCalledTimes(3);
         expect(api.getUpdateStatus.mock.calls[2][1]).toBe('W/"upd-1"');
         expect(screen.queryByLabelText('An update is available')).not.toBeInTheDocument();
@@ -446,5 +447,26 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         } finally {
             window.removeEventListener('omnisub:event', onEvent);
         }
+    });
+});
+
+describe('job logs opened again (#636)', () => {
+    it('useJobLogs shows the full log it had when the server answers 304', async () => {
+        vi.stubGlobal('WebSocket', undefined);
+        api.getActivity.mockResolvedValue({ status: 200, headers: {}, data: emptySnapshot() });
+        api.getJob.mockReset();
+        api.getJob
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"j"' }, data: { logs: ['a', 'b', 'c'] } })
+            .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"j"' }, data: '' });
+        const { result } = renderHook(() => useJobLogs());
+        const job = { id: 'j1', type: 'create_context', logs: ['c'] };
+        for (let i = 0; i < 2; i += 1) {
+            await act(async () => { await result.current.showLogs(job); });
+            expect(result.current.logs.lines).toEqual(['a', 'b', 'c']);
+            act(() => result.current.closeLogs());
+            expect(result.current.logs).toBeNull();
+        }
+        expect(api.getJob.mock.calls).toEqual([['j1'], ['j1', undefined, 'W/"j"']]);
+        vi.unstubAllGlobals();
     });
 });

@@ -43,6 +43,15 @@ DIGEST_WINDOW = timedelta(hours=24)
 ENGINE_STATES = ("extracting", "translating")
 
 
+def _notify(reason: str, item_id: Optional[str] = None) -> None:
+    """Tell the UI that the autopilot changed (coalesced; best effort)."""
+    try:
+        from utils.event_broadcaster import autopilot_changed
+        autopilot_changed(reason, item_id)
+    except Exception as e:
+        logger.debug(f"autopilot_updated not sent: {e}")
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -187,6 +196,7 @@ class AutopilotService:
         await asyncio.to_thread(self._ensure_enabled_at)
         self._running = True
         self._tasks = [asyncio.create_task(self._loop(name), name=f"autopilot-{name}") for name in LOOPS]
+        _notify("started")
         logger.info("Autopilot service started (it idles while 'autopilot_enabled' is off).")
 
     async def stop(self, *, close_store: bool = True) -> None:
@@ -202,6 +212,7 @@ class AutopilotService:
                 except (asyncio.CancelledError, Exception):
                     pass
             self._tasks = []
+            _notify("stopped")
             logger.info("Autopilot service stopped.")
         if close_store and self._store is not None:
             try:
@@ -260,6 +271,7 @@ class AutopilotService:
                 "reconcile": self._reconcile_tick, "health": self._health_tick}[name]
         state = self._loops[name]
         state["last_run"] = iso_utc(self.now())
+        before = (state["last_ok"], state["last_error"])
         try:
             await tick()
         except asyncio.CancelledError:
@@ -267,8 +279,12 @@ class AutopilotService:
         except Exception as e:
             state["last_ok"], state["last_error"] = False, f"{type(e).__name__}: {e}"[:300]
             logger.error(f"Autopilot {name} tick failed: {e}", exc_info=True)
+            if before != (False, state["last_error"]):
+                _notify(f"loop_{name}")
             return False
         state["last_ok"], state["last_error"] = True, None
+        if before != (True, None):
+            _notify(f"loop_{name}")
         return True
 
     async def _poll_tick(self) -> Dict:
@@ -332,6 +348,7 @@ class AutopilotService:
             await asyncio.to_thread(self.notifier.no_source, item)
         elif kind == "failed":
             await asyncio.to_thread(self.notifier.item_failed, item)
+        _notify(kind, item.get("id"))
 
     @staticmethod
     def _forget(path: str) -> None:
@@ -532,6 +549,7 @@ class AutopilotService:
             raise ValueError(f"an item in state '{current['state']}' cannot be skipped")
         if item["state"] in ("extracting", "translating"):
             self.watcher._cancel_queue_rows(item)
+            _notify("skip_requested", item_id)
         return updated
 
     def check_now(self, item_id: str) -> Dict:

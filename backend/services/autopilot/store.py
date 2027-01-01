@@ -95,6 +95,15 @@ def parse_iso(value: Union[str, datetime, None]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def _notify(reason: str, item_id: Optional[str] = None) -> None:
+    """Tell the UI that items changed (coalesced; best effort, after the write)."""
+    try:
+        from utils.event_broadcaster import autopilot_changed
+        autopilot_changed(reason, item_id)
+    except Exception as exc:
+        logger.debug(f"autopilot_updated not sent: {exc}")
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -185,6 +194,7 @@ class AutopilotStore:
                 return self._decode(row), False
 
             item_id = uuid.uuid4().hex
+            older: List[sqlite3.Row] = []
             events = self._event([], "waiting", "detected")
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -209,7 +219,9 @@ class AutopilotStore:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
-            return self._fetch(item_id), True
+            created = self._fetch(item_id)
+        _notify("detected", None if older else item_id)   # superseded items changed too: not about one item
+        return created, True
 
     def due_items(self, now: datetime, limit: int = 20) -> List[Dict]:
         """Waiting (or legacy detected) items whose time has come, and failed items with a retry due, oldest first."""
@@ -281,7 +293,9 @@ class AutopilotStore:
                     return None
             else:
                 self._conn.execute(f"UPDATE items SET {assignments} WHERE id = ?", (*sets.values(), item_id))
-            return self._fetch(item_id)
+            updated = self._fetch(item_id)
+        _notify(state, item_id)
+        return updated
 
     def schedule_retry(self, item_id: str, error: str, delay_seconds: float, max_attempts: int,
                        *, expected_states: Optional[Iterable[str]] = None) -> Optional[Dict]:
@@ -543,7 +557,9 @@ class AutopilotStore:
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
                 pass
-            return deleted
+        if deleted:
+            _notify("pruned")
+        return deleted
 
     # ------------------------------------------------------------------
     # Cursors

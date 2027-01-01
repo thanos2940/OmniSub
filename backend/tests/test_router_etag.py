@@ -13,7 +13,7 @@ from main import app
 from routers import activity
 from utils import metadata_index
 from utils.http_etag import conditional_json_response, etag_from_payload, etag_matches, make_weak_etag
-from utils.jobs_manager import create_job, jobs
+from utils.jobs_manager import JobStatus, create_job, jobs
 from utils.translation_queue import KIND_TRANSLATION, PRIORITY_MANUAL, TranslationQueue
 
 
@@ -1136,3 +1136,116 @@ class TestLibraryAuditEtag:
                 state_file.unlink()
 
 
+
+
+# ---------------------------------------------------------------------------
+# GET /jobs/{id}, /api/queue/{id}/logs and /api/dashboard (#636)
+# ---------------------------------------------------------------------------
+
+def _revalidate(client, path, times=9):
+    """First GET plus ``times`` conditional repeats, all of which must be an empty 304."""
+    first = client.get(path)
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+    assert etag.startswith('W/"')
+    for _ in range(times):
+        again = client.get(path, headers={"If-None-Match": etag})
+        assert again.status_code == 304 and again.content == b"" and again.headers["etag"] == etag
+    return first, etag
+
+
+def _queue_item(**kwargs):
+    return TranslationQueue().enqueue(project_name="EtagShow", episode_name="S01E01", priority=PRIORITY_MANUAL,
+                                      kind=KIND_TRANSLATION, **kwargs)
+
+
+class TestJobEtag:
+
+    def test_in_memory_job_304_until_it_changes(self, client):
+        jobs["etag-job"] = JobStatus(id="etag-job", status="running", project_name="EtagShow")
+        jobs["etag-job"].logs.extend(f"line {i}" for i in range(200))
+        first, etag = _revalidate(client, "/jobs/etag-job")
+        assert first.json()["id"] == "etag-job" and len(first.json()["logs"]) == 200
+
+        jobs["etag-job"].logs.append("one more")
+        changed = client.get("/jobs/etag-job", headers={"If-None-Match": etag})
+        assert changed.status_code == 200 and changed.headers["etag"] != etag
+        assert changed.json()["logs"][-1] == "one more"
+
+    def test_queue_row_fallback_304_until_the_row_changes(self, client):
+        item = _queue_item()
+        first, etag = _revalidate(client, f"/jobs/bg_{item}")
+        assert first.json()["status"] == "pending"
+        TranslationQueue().update_status(item, status="completed", logs=["done"])
+        changed = client.get(f"/jobs/bg_{item}", headers={"If-None-Match": etag})
+        assert changed.status_code == 200
+        assert changed.json()["status"] == "completed" and changed.json()["logs"] == ["done"]
+
+    def test_removed_queue_row_and_unknown_job(self, client):
+        first, _ = _revalidate(client, "/jobs/bg_gone", times=1)
+        assert first.json()["status"] == "cancelled"
+        assert client.get("/jobs/unknown", headers={"If-None-Match": "*"}).status_code == 404
+
+    def test_direct_call_returns_the_job(self):
+        from routers.jobs import get_job
+        jobs["etag-direct"] = JobStatus(id="etag-direct", status="running", project_name="EtagShow")
+        assert get_job("etag-direct") is jobs["etag-direct"]
+        assert get_job("bg_gone")["status"] == "cancelled"
+
+
+class TestQueueLogsEtag:
+
+    @pytest.mark.parametrize("prefix", ["/api/queue", "/queue"])
+    def test_304_until_the_log_grows(self, client, prefix):
+        item = _queue_item()
+        TranslationQueue().update_status(item, logs=["a", "b"])
+        first, etag = _revalidate(client, f"{prefix}/{item}/logs")
+        assert first.json() == {"logs": ["a", "b"]}
+        TranslationQueue().update_status(item, logs=["a", "b", "c"])
+        changed = client.get(f"{prefix}/{item}/logs", headers={"If-None-Match": etag})
+        assert changed.status_code == 200 and changed.json() == {"logs": ["a", "b", "c"]}
+
+    def test_direct_call_returns_a_dict(self):
+        from routers.queue import get_queue_item_logs
+        assert get_queue_item_logs("nope") == {"logs": []}
+
+
+class TestDashboardEtag:
+
+    @pytest.fixture(autouse=True)
+    def fresh_cache(self):
+        from routers import dashboard
+        dashboard._dashboard_cache.update(ts=0.0, data=None, etag=None)
+        yield
+        dashboard._dashboard_cache.update(ts=0.0, data=None, etag=None)
+
+    def test_304_from_the_cache_without_hashing_again(self, client, monkeypatch):
+        from routers import dashboard
+        builds, hashes = [], []
+        monkeypatch.setattr(dashboard, "_build_dashboard", lambda: builds.append(1) or {"n": 1})
+        real = dashboard.etag_from_payload
+        monkeypatch.setattr(dashboard, "etag_from_payload", lambda payload: hashes.append(1) or real(payload))
+        first, _ = _revalidate(client, "/api/dashboard")
+        assert first.json() == {"n": 1}
+        assert len(builds) == 1 and len(hashes) == 1
+
+    def test_recomputed_after_the_ttl(self, client, monkeypatch):
+        from routers import dashboard
+        value = {"n": 1}
+        monkeypatch.setattr(dashboard, "_build_dashboard", lambda: dict(value))
+        _, etag = _revalidate(client, "/api/dashboard", times=1)
+
+        dashboard._dashboard_cache["ts"] = 0.0   # the TTL ran out, nothing changed
+        assert client.get("/api/dashboard", headers={"If-None-Match": etag}).status_code == 304
+
+        value["n"] = 2
+        dashboard._dashboard_cache["ts"] = 0.0
+        changed = client.get("/api/dashboard", headers={"If-None-Match": etag})
+        assert changed.status_code == 200 and changed.json() == {"n": 2} and changed.headers["etag"] != etag
+
+    @pytest.mark.asyncio
+    async def test_direct_call_returns_the_payload(self, monkeypatch):
+        from routers import dashboard
+        monkeypatch.setattr(dashboard, "_build_dashboard", lambda: {"n": 1})
+        assert await dashboard.get_dashboard() == {"n": 1}
+        assert await dashboard.get_dashboard() == {"n": 1}
