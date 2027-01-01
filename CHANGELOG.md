@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.2 — 2027-01-01
+
+**Translation quality**
+- ASS override blocks with leading spaces or comments are treated as tags, sign collision checks refresh bounding geometry after fitting each group, and plain SRT companions unify stacked ASS dialogue layers (scoped by language and speaker).
+- Missing-line recovery and script repair now route through `finalize_units` with shared passthrough guards and inherited glossaries.
+- Kept glossary terms no longer skew the Latin-ratio check, matched outer quotes are preserved when the source line is quoted, `<I>` tags and speaker line breaks survive SRT cleaning, structured output parsers scan past bracketed preambles, CJK/Thai wrapping keeps inline HTML/ASS tags attached to adjacent characters, and episode summaries sort in natural numeric order.
+
+**Speed & interface**
+- Queue, runner, and new `autopilot_updated` WebSocket events carry project scope and coalesce invalidations with row reconciliation, cutting idle polling dramatically (idle runner polls once per minute; `TopBar` pauses review polling while WebSocket is open and slows update checks to 15 minutes).
+- Added weak ETags and `conditionalGet` across jobs, logs, dashboard, activity snapshots, and `libraryCache`; `Settings` fetches system status once.
+- Virtual lists (`useVirtualList`), `EditorView` single-cue typing, `GlossaryEditor` offsets, `LibraryPage` deferred search/sorting, and incremental log viewers avoid layout reads and full-list rebuilds.
+
 ## 1.10.1 — 2026-12-30
 
 **Security**
