@@ -101,7 +101,7 @@ def _find_balanced_json_span(text: str, start: int) -> Optional[str]:
 
 
 def _iter_balanced_json_spans(text: str) -> Iterator[str]:
-    """Yield balanced `{...}` and `[...]` candidate spans in left-to-right order."""
+    """Yield balanced `{...}` and `[...]` candidate spans in left-to-right order, those inside another included."""
     n = len(text)
     i = 0
     while i < n:
@@ -137,6 +137,26 @@ def iter_parsed_json_spans(text: str) -> Iterator[Any]:
         ok, parsed = _parse_json_candidate(span)
         if ok:
             yield parsed
+
+
+def iter_top_level_json_spans(text: str) -> Iterator[Any]:
+    """Like ``iter_parsed_json_spans``, but without the objects and arrays inside one already yielded.
+
+    For callers where a part of the payload looks like the payload itself (an item of ``new_terms`` may
+    look like a translated line).
+    """
+    candidate = _strip_markdown_fences(text or "")
+    i = 0
+    while i < len(candidate):
+        if candidate[i] in "{[":
+            span = _find_balanced_json_span(candidate, i)
+            if span is not None:
+                ok, parsed = _parse_json_candidate(span)
+                if ok:
+                    yield parsed
+                    i += len(span)
+                    continue
+        i += 1
 
 
 def extract_json_text(text: str) -> str:

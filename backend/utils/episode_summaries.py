@@ -14,21 +14,37 @@ Storage:
     Format: {"S01E01 - Title": "summary text...", ...}
 """
 
+import bisect
 import json
 import logging
-from typing import Dict, List, Optional, Any
+import re
+from typing import Dict, List, Optional, Any, Tuple
 
 from utils import storage
 
 logger = logging.getLogger(__name__)
+
+_DIGITS_RE = re.compile(r"(\d+)")
+
+
+def natural_episode_sort_key(name: str) -> Tuple:
+    """Sort key that orders episode names by their numbers ("Episode 2" before "Episode 10",
+    "S01E99" before "S01E100"). The name itself breaks ties, so the order is always the same."""
+    name = str(name)
+    chunks = tuple(
+        (0, int(chunk)) if chunk.isdecimal() else (1, chunk.casefold())
+        for chunk in _DIGITS_RE.split(name)
+    )
+    return chunks, name
 
 
 class EpisodeSummaryManager:
     """Manage per-episode summaries for a project.
 
     Summaries are stored in a single JSON file, keyed by episode name.
-    Episode names are assumed to sort chronologically (S01E01, S01E02, ...),
-    which matches the naming convention used throughout Omnisub.
+    Episode names are assumed to be chronological in natural order (S01E01, S01E02, ...
+    S01E100; see ``natural_episode_sort_key``), which matches the naming convention used
+    throughout Omnisub.
     """
 
     def __init__(self, project_name: str):
@@ -83,14 +99,14 @@ class EpisodeSummaryManager:
     ) -> List[Dict[str, str]]:
         """Get the last N episode summaries before episode_name.
 
-        Assumes episode names sort chronologically (S01E01, S01E02, ...).
+        Episode names are compared by ``natural_episode_sort_key``.
         Returns a list of {"episode": ep_name, "summary": summary_text}.
         """
         all_summaries = self.load_all()
         if not all_summaries:
             return []
 
-        sorted_episodes = sorted(all_summaries.keys())
+        sorted_episodes = sorted(all_summaries, key=natural_episode_sort_key)
 
         # Find position of current episode in the sorted list
         try:
@@ -98,8 +114,8 @@ class EpisodeSummaryManager:
         except ValueError:
             # Not summarised yet: its place in episode order, so going back to fill in
             # an early episode never gets later episodes' plot as "previously".
-            import bisect
-            current_idx = bisect.bisect_left(sorted_episodes, episode_name)
+            sorted_keys = [natural_episode_sort_key(ep) for ep in sorted_episodes]
+            current_idx = bisect.bisect_left(sorted_keys, natural_episode_sort_key(episode_name))
 
         start = max(0, current_idx - count)
         recent = sorted_episodes[start:current_idx]

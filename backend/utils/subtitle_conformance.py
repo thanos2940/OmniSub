@@ -17,6 +17,8 @@ _TAG_RE = re.compile(
 )
 _VISUAL_LINE_BREAK_RE = re.compile(r"\r?\n|\\[Nn]")
 _CLOSING_HTML_TAG_RE = re.compile(r"^(?:</[A-Za-z][A-Za-z0-9]*[ \t]*>)+$")
+# An ASS block that only switches formatting off ({\i0}, {\b0\i0}, a bare {\r}).
+_CLOSING_ASS_BLOCK_RE = re.compile(r"^\{(?:\\(?:[ibus]0|r)[ \t]*)+\}$")
 _VOID_HTML_TAGS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
@@ -234,15 +236,32 @@ def tokenize_tag_aware_words(text: str) -> List[str]:
 
 
 def _char_units(text: str) -> List[str]:
-    """Split non-space-delimited text into atomic characters while keeping inline tags intact."""
+    """Split non-space-delimited text into atomic characters with their inline tags attached.
+
+    A tag that only closes formatting belongs to the character before it, any other tag to the
+    character after it, so a break never strands a tag on the wrong line.
+    """
     units: List[str] = []
-    for part in _TAG_RE.split(text):
+    pending_prefix = ""
+    for part in _TAG_RE.split(text or ""):
         if not part:
             continue
         if _TAG_RE.fullmatch(part):
-            units.append(part)
+            closing = _CLOSING_HTML_TAG_RE.match(part) or _CLOSING_ASS_BLOCK_RE.match(part)
+            if closing and units and not pending_prefix:
+                units[-1] += part
+            else:
+                pending_prefix += part
         else:
-            units.extend(part)
+            chars = list(part)
+            chars[0] = pending_prefix + chars[0]
+            pending_prefix = ""
+            units.extend(chars)
+    if pending_prefix:
+        if units:
+            units[-1] += pending_prefix
+        else:
+            units.append(pending_prefix)
     return units
 
 
@@ -275,8 +294,10 @@ def _balanced_split(units: List[str], n: int, total: int, sep: str = " ") -> Lis
                 clean_u = vis_u.lstrip(_LEADING_WRAP_PUNCT).lower()
                 if clean_u in _GREEK_PROCLITICS:
                     score += _GREEK_PROCLITIC_PENALTY
-            if sep == "" and i + 1 < len(units) and units[i + 1] in _NO_LEADING_PUNCT:
-                score += 5.0
+            if sep == "" and i + 1 < len(units):
+                vis_next = _visible_text(units[i + 1])
+                if vis_next and vis_next[0] in _NO_LEADING_PUNCT:
+                    score += 5.0
             if best_score is None or score < best_score:
                 best_i, best_score = i, score
         if best_i is None:

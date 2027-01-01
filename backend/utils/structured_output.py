@@ -4,9 +4,14 @@ Structured JSON output schema and parsing logic for translator agent (Plan 18).
 
 from collections import Counter
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from pydantic import BaseModel, Field
-from utils.llm_utils import loads_tolerant, strip_reasoning_blocks, parse_translations_from_text
+from utils.llm_utils import (
+    iter_parsed_json_spans,
+    iter_top_level_json_spans,
+    parse_translations_from_text,
+    strip_reasoning_blocks,
+)
 from utils.text_normalize import sanitize_translation_text
 
 logger = logging.getLogger("omnisub.structured_output")
@@ -101,11 +106,11 @@ def use_source_echo(model_name: str, force_echo: bool = False) -> bool:
 
 def parse_new_terms(text: str) -> List[Dict[str, str]]:
     """Best-effort extraction of the optional new_terms array from a response."""
-    from utils.llm_utils import loads_tolerant
     try:
-        parsed = loads_tolerant(strip_reasoning_blocks(text or ""))
-        if isinstance(parsed, dict):
-            terms = parsed.get("new_terms") or []
+        for parsed in iter_parsed_json_spans(strip_reasoning_blocks(text or "")):
+            terms = parsed.get("new_terms") if isinstance(parsed, dict) else None
+            if not isinstance(terms, list):
+                continue
             out = []
             for t in terms:
                 if isinstance(t, dict) and t.get("term") and t.get("translation"):
@@ -114,7 +119,8 @@ def parse_new_terms(text: str) -> List[Dict[str, str]]:
                         "translation": str(t["translation"]).strip(),
                         "type": str(t.get("type", "other")),
                     })
-            return out[:10]
+            if out:
+                return out[:10]
     except Exception:
         pass
     return []
@@ -123,10 +129,9 @@ def parse_new_terms(text: str) -> List[Dict[str, str]]:
 def parse_episode_summary(text: str) -> str:
     """Best-effort extraction of the optional episode_summary string from a response."""
     try:
-        parsed = loads_tolerant(strip_reasoning_blocks(text or ""))
-        if isinstance(parsed, dict):
-            summary = parsed.get("episode_summary")
-            if isinstance(summary, str):
+        for parsed in iter_parsed_json_spans(strip_reasoning_blocks(text or "")):
+            summary = parsed.get("episode_summary") if isinstance(parsed, dict) else None
+            if isinstance(summary, str) and summary.strip():
                 return summary.strip()
     except Exception:
         pass
@@ -200,6 +205,106 @@ def _is_translation_item(item: Any) -> bool:
     return True
 
 
+def _lines_from_span(
+    parsed: Any,
+    source_lines: Optional[Any] = None,
+    target_lang: Optional[str] = None,
+    target_lang_code: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """The translated lines in one JSON value of a response, and whether it is an answer even without any
+    (an explicit empty list, or only blank lines) rather than a stray bracket in the text."""
+    lines_data = None
+    explicit = False   # the payload said "these are the lines", even when there are none
+    if isinstance(parsed, dict):
+        if "lines" in parsed and isinstance(parsed["lines"], list):
+            lines_data = parsed["lines"]
+            explicit = True
+        elif "translations" in parsed and isinstance(parsed["translations"], list):
+            lines_data = parsed["translations"]
+            explicit = True
+        else:
+            # Check if parsed is a map from numeric string key to translation: {"1": "...", "2": "..."}
+            valid_num_keys = [k for k in parsed.keys() if isinstance(k, str) and k.strip().isdigit()]
+            if valid_num_keys and len(valid_num_keys) >= len(parsed) * 0.5:
+                lines_data = []
+                for k, v in parsed.items():
+                    if str(k).strip().isdigit():
+                        if isinstance(v, dict):
+                            item_dict = dict(v)
+                            item_dict.setdefault("i", int(k))
+                            lines_data.append(item_dict)
+                        elif isinstance(v, str):
+                            lines_data.append({"i": int(k), "t": v})
+            else:
+                # If model returned a list of dicts directly under a different key
+                for key, val in parsed.items():
+                    if key in _AUXILIARY_KEYS or not isinstance(val, list):
+                        continue
+                    if any(_is_translation_item(item) for item in val):
+                        lines_data = val
+                        break
+    elif isinstance(parsed, list):
+        lines_data = parsed
+
+    results = []
+    for item in (lines_data or []):
+        if isinstance(item, dict):
+            # Normalize keys to lower case for tolerant lookup
+            lower_keys = {k.lower(): v for k, v in item.items() if isinstance(k, str)}
+            idx = None
+            if "i" in lower_keys:
+                idx = lower_keys["i"]
+            elif "index" in lower_keys:
+                idx = lower_keys["index"]
+            elif "line" in lower_keys:
+                idx = lower_keys["line"]
+            elif "line_number" in lower_keys:
+                idx = lower_keys["line_number"]
+
+            translated_text = None
+            if "t" in lower_keys:
+                translated_text = lower_keys["t"]
+            elif "text" in lower_keys:
+                translated_text = lower_keys["text"]
+            elif "translation" in lower_keys:
+                translated_text = lower_keys["translation"]
+            elif "target" in lower_keys:
+                translated_text = lower_keys["target"]
+
+            src_head = lower_keys.get("s") or lower_keys.get("src") or lower_keys.get("source") or lower_keys.get("source_text") or ""
+            if idx is not None and translated_text is not None:
+                if isinstance(idx, bool):
+                    continue
+                try:
+                    parsed_idx = int(idx)
+                except (ValueError, TypeError):
+                    continue
+                from utils.llm_utils import _lookup_source_line
+                src_head_str = str(src_head)
+                src_for_item = _lookup_source_line(source_lines, parsed_idx) or (src_head_str if src_head_str.strip() else "")
+                line_text = sanitize_translation_text(
+                    str(translated_text).replace("<br>", "\n"),
+                    source_text=src_for_item or None,
+                    target_lang=target_lang,
+                    target_lang_code=target_lang_code,
+                )
+                if not line_text or not line_text.strip():
+                    continue
+                results.append({
+                    "index": parsed_idx,
+                    "text": line_text,
+                    "src_head": src_head_str,
+                    "source_text": src_head_str,
+                })
+
+    # A stray "[]" or a list of something else is no answer: the lines may be in the text around it.
+    answered = (
+        (explicit and (not lines_data or any(isinstance(item, dict) for item in lines_data)))
+        or any(_is_translation_item(item) for item in (lines_data or []))
+    )
+    return results, answered
+
+
 def parse_structured(
     text: str,
     expected_count: int = 0,
@@ -223,101 +328,19 @@ def parse_structured(
     clean_text = strip_reasoning_blocks(text)
 
     try:
-        parsed = loads_tolerant(clean_text)
-        if parsed is None:
+        found_json = False
+        answered = False
+        # The payload may follow other brackets ("Translated lines [1, 2]:"): the first span with lines counts.
+        for parsed in iter_top_level_json_spans(clean_text):
+            found_json = True
+            results, span_answered = _lines_from_span(parsed, source_lines, target_lang, target_lang_code)
+            if results:
+                return _fix_line_count_mismatch(results, expected_count) if expected_count > 0 else results
+            answered = answered or span_answered
+        if answered:
+            return []
+        if not found_json:
             logger.warning("Failed to parse structured JSON, falling back to text parsing: no valid JSON found")
-        
-        lines_data = None
-        explicit = False   # the payload said "these are the lines", even when there are none
-        if isinstance(parsed, dict):
-            if "lines" in parsed and isinstance(parsed["lines"], list):
-                lines_data = parsed["lines"]
-                explicit = True
-            elif "translations" in parsed and isinstance(parsed["translations"], list):
-                lines_data = parsed["translations"]
-                explicit = True
-            else:
-                # Check if parsed is a map from numeric string key to translation: {"1": "...", "2": "..."}
-                valid_num_keys = [k for k in parsed.keys() if isinstance(k, str) and k.strip().isdigit()]
-                if valid_num_keys and len(valid_num_keys) >= len(parsed) * 0.5:
-                    lines_data = []
-                    for k, v in parsed.items():
-                        if str(k).strip().isdigit():
-                            if isinstance(v, dict):
-                                item_dict = dict(v)
-                                item_dict.setdefault("i", int(k))
-                                lines_data.append(item_dict)
-                            elif isinstance(v, str):
-                                lines_data.append({"i": int(k), "t": v})
-                else:
-                    # If model returned a list of dicts directly under a different key
-                    for key, val in parsed.items():
-                        if key in _AUXILIARY_KEYS or not isinstance(val, list):
-                            continue
-                        if any(_is_translation_item(item) for item in val):
-                            lines_data = val
-                            break
-        elif isinstance(parsed, list):
-            lines_data = parsed
-
-        results = []
-        for item in (lines_data or []):
-            if isinstance(item, dict):
-                # Normalize keys to lower case for tolerant lookup
-                lower_keys = {k.lower(): v for k, v in item.items() if isinstance(k, str)}
-                idx = None
-                if "i" in lower_keys:
-                    idx = lower_keys["i"]
-                elif "index" in lower_keys:
-                    idx = lower_keys["index"]
-                elif "line" in lower_keys:
-                    idx = lower_keys["line"]
-                elif "line_number" in lower_keys:
-                    idx = lower_keys["line_number"]
-
-                translated_text = None
-                if "t" in lower_keys:
-                    translated_text = lower_keys["t"]
-                elif "text" in lower_keys:
-                    translated_text = lower_keys["text"]
-                elif "translation" in lower_keys:
-                    translated_text = lower_keys["translation"]
-                elif "target" in lower_keys:
-                    translated_text = lower_keys["target"]
-
-                src_head = lower_keys.get("s") or lower_keys.get("src") or lower_keys.get("source") or lower_keys.get("source_text") or ""
-                if idx is not None and translated_text is not None:
-                    if isinstance(idx, bool):
-                        continue
-                    try:
-                        parsed_idx = int(idx)
-                    except (ValueError, TypeError):
-                        continue
-                    from utils.llm_utils import _lookup_source_line
-                    src_head_str = str(src_head)
-                    src_for_item = _lookup_source_line(source_lines, parsed_idx) or (src_head_str if src_head_str.strip() else "")
-                    clean_text = sanitize_translation_text(
-                        str(translated_text).replace("<br>", "\n"),
-                        source_text=src_for_item or None,
-                        target_lang=target_lang,
-                        target_lang_code=target_lang_code,
-                    )
-                    if not clean_text or not clean_text.strip():
-                        continue
-                    results.append({
-                        "index": parsed_idx,
-                        "text": clean_text,
-                        "src_head": src_head_str,
-                        "source_text": src_head_str,
-                    })
-
-        if results:
-            return _fix_line_count_mismatch(results, expected_count) if expected_count > 0 else results
-        # A stray "[]" or a list of something else is no answer: the lines may be in the text around it.
-        if explicit and (not lines_data or any(isinstance(item, dict) for item in lines_data)):
-            return []
-        if any(_is_translation_item(item) for item in (lines_data or [])):
-            return []
     except Exception as e:
         logger.warning(f"Failed to parse structured JSON, falling back to text parsing: {e}")
 

@@ -2,7 +2,7 @@ from typing import Dict
 from fastapi import APIRouter, HTTPException, BackgroundTasks
 
 from utils import storage
-from utils.episode_summaries import EpisodeSummaryManager
+from utils.episode_summaries import EpisodeSummaryManager, natural_episode_sort_key
 from utils.jobs_manager import create_job, update_job
 from routers.settings import validate_llm_access
 
@@ -13,7 +13,7 @@ router = APIRouter()
 async def get_episode_summaries(project_name: str):
     """Get all episode summaries for a project.
 
-    Returns a dict of {episode_name: summary_text} sorted by episode name.
+    Returns a dict of {episode_name: summary_text} in episode order.
     """
     metadata = storage.load_project_metadata(project_name)
     if not metadata:
@@ -22,7 +22,7 @@ async def get_episode_summaries(project_name: str):
     mgr = EpisodeSummaryManager(project_name)
     all_summaries = mgr.load_all()
     # Return sorted for frontend display
-    return {k: all_summaries[k] for k in sorted(all_summaries)}
+    return {k: all_summaries[k] for k in sorted(all_summaries, key=natural_episode_sort_key)}
 
 
 @router.put("/projects/{project_name}/summaries/{episode_name}")

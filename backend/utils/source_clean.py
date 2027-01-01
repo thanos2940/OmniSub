@@ -37,10 +37,31 @@ _SPEAKER_LABEL_RE = re.compile(
     r"^([ \t]*(?:[-–—][ \t]*)?(?:<i>[ \t]*(?:[-–—][ \t]*)?)?)[A-Z][a-zA-Z ]{1,15}:", re.MULTILINE
 )
 _EMPTY_ITALICS_RE = re.compile(r"<i>(\s*)</i>")
+_ITALIC_TAG_RE = re.compile(r"<(/?)i\s*>", re.IGNORECASE)
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+_BARE_DASH_RE = re.compile(r"^\s*[-–—]\s*$")
+# A line that opens with a dialogue dash (after an optional <i>): another speaker's line.
+_DIALOGUE_LINE_RE = re.compile(r"^(?:<i>\s*)?[-–—]")
 
 
 def _visible(text: str) -> str:
     return re.sub(r'<[^>]+>', '', text or "").strip()
+
+
+def _fold_lines(text: str) -> str:
+    """Wrapped prose on one line, with single blanks; a line that opens with a dialogue dash keeps its break."""
+    out = ""
+    for line in _LINE_BREAK_RE.split(text):
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line:
+            continue
+        if not out:
+            out = line
+        elif _DIALOGUE_LINE_RE.match(line):
+            out += f"\n{line}" if _visible(out) else line   # only an opening tag so far: no line of its own
+        else:
+            out += f" {line}"
+    return out
 
 
 def clean_srt(
@@ -68,8 +89,8 @@ def clean_srt(
         # 1. Clean formatting tags
         text = orig_text
         if preserve_italics:
-            # Strip all tags except <i> and </i>
-            text = text.replace("<i>", "__I_START__").replace("</i>", "__I_END__")
+            # Strip all tags except <i> and </i> (<I> becomes <i>)
+            text = _ITALIC_TAG_RE.sub(lambda m: "__I_END__" if m.group(1) else "__I_START__", text)
             text = re.sub(r'<[^>]+>', '', text)
             text = text.replace("__I_START__", "<i>").replace("__I_END__", "</i>")
         else:
@@ -92,11 +113,15 @@ def clean_srt(
                 text = re.sub(r'(\s+)</i>', r'</i>\1', text)
 
         text = _EMPTY_ITALICS_RE.sub(r'\1', text)
+        if strip_sdh and text != before_sdh:
+            # "- [sighs]" next to another speaker's line: its dash alone is no line.
+            spoken = [line for line in _LINE_BREAK_RE.split(text) if not _BARE_DASH_RE.match(line)]
+            if any(_visible(line) for line in spoken):
+                text = "\n".join(spoken)
 
         # Clean whitespace
-        text = text.strip()
-        text = re.sub(r'\s+', ' ', text)
-        
+        text = _fold_lines(text)
+
         cleaned_entry = {**entry, "original": text}
         cleaned.append(cleaned_entry)
         clean_to_orig[len(cleaned) - 1] = [idx]
@@ -232,6 +257,16 @@ def import_and_clean_srt(
                 orig_text = entry.get("original", "").strip()
                 entry["src_hash"] = hashlib.sha256(orig_text.encode("utf-8")).hexdigest()[:16]
         
+        if clean_enabled:
+            # An episode imported before dialogue breaks were kept has such a cue on one line: the same source
+            # text, so its translation still carries over.
+            new_hashes = {
+                hashlib.sha256(" ".join(entry["original"].split()).encode("utf-8")).hexdigest()[:16]: entry["src_hash"]
+                for entry in cleaned_data if "\n" in (entry.get("original") or "")
+            }
+            for entry in old_lines:
+                entry["src_hash"] = new_hashes.get(entry["src_hash"], entry["src_hash"])
+
         min_ratio = global_config.get("incremental_min_unchanged_ratio", 0.5)
         cleaned_data, carried_over = align_and_carry_translations(old_lines, cleaned_data, min_ratio)
         
